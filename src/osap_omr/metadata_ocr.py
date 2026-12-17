@@ -34,9 +34,15 @@ def extract_score_metadata(
     w, h = img.size
     header_h = min(h, max(80, first_staff_y_top - 12))
     header = img.crop((0, 0, w, header_h))
+    # Escalar 1.5x mejora notablemente la preservación de espacios en tipografía editorial de cabecera
+    scale = 1.5
+    header_up = header.resize(
+        (max(1, round(header.width * scale)), max(1, round(header.height * scale))),
+        Image.Resampling.LANCZOS,
+    )
 
     ocr = _get_ocr()
-    result, _ = ocr(np.asarray(header), use_cls=False)
+    result, _ = ocr(np.asarray(header_up), use_cls=False)
     if not result:
         return ScoreMetadata()
 
@@ -45,8 +51,8 @@ def extract_score_metadata(
         txt = str(text).strip()
         if float(score) < min_score or len(txt) < 2:
             continue
-        xs = [float(pt[0]) for pt in box]
-        ys = [float(pt[1]) for pt in box]
+        xs = [float(pt[0]) / scale for pt in box]
+        ys = [float(pt[1]) / scale for pt in box]
         xc = (min(xs) + max(xs)) / 2.0 / max(1, w)
         yc = (min(ys) + max(ys)) / 2.0 / max(1, header_h)
         bh = max(ys) - min(ys)

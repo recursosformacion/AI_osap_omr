@@ -14,6 +14,7 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from music21 import clef, converter, key, layout, meter, note, stream
 
@@ -102,6 +103,134 @@ def _part_label(slot: int, max_staves: int) -> str:
     if max_staves == 2:
         return ["Teclado (MD)", "Teclado (MI)"][slot]
     return f"Parte {slot + 1}"
+
+
+def _part_abbrev(slot: int, max_staves: int) -> str:
+    if max_staves == 6:
+        return ["S", "C", "T", "B", "Pno.", "Pno."][slot]
+    if max_staves == 4:
+        return ["V1", "V2", "Org.", "Org."][slot]
+    if max_staves == 3:
+        return ["V", "Org.", "Org."][slot]
+    if max_staves == 2:
+        return ["Pno.", "Pno."][slot]
+    return f"P{slot + 1}"
+
+
+def _postprocess_musicxml_layout(
+    xml_path: Path,
+    *,
+    title: str | None,
+    subtitle: str | None,
+    composer: str | None,
+    max_staves: int,
+    hidden_measures_by_part_idx: dict[int, set[int]],
+    shown_measures_by_part_idx: dict[int, set[int]],
+) -> None:
+    """Inyecta créditos visuales (título/subtítulo/autor), escala A4 coral y ocultado de pentagramas vacíos."""
+    raw = xml_path.read_text(encoding="utf-8")
+    # Conservar declaración XML y DOCTYPE
+    doctype = ""
+    for line in raw.splitlines():
+        if line.strip().startswith("<!DOCTYPE"):
+            doctype = line.strip()
+            break
+
+    root = ET.fromstring(raw)
+
+    # 1. Escala y página A4 más compacta para partituras de 4-6 pentagramas (evita líneas de 2 compases en MuseScore)
+    defaults = root.find("defaults")
+    if defaults is None:
+        defaults = ET.Element("defaults")
+        root.insert(0, defaults)
+    scaling = defaults.find("scaling")
+    if scaling is None:
+        scaling = ET.SubElement(defaults, "scaling")
+    mm_el = scaling.find("millimeters")
+    if mm_el is None:
+        mm_el = ET.SubElement(scaling, "millimeters")
+    mm_el.text = "5.2" if max_staves >= 5 else "6.0"
+    tenths_el = scaling.find("tenths")
+    if tenths_el is None:
+        tenths_el = ET.SubElement(scaling, "tenths")
+    tenths_el.text = "40"
+
+    if defaults.find("page-layout") is None:
+        # A4 (210 x 297 mm) en décimas según scaling
+        mm_val = float(mm_el.text)
+        page_w = round((210.0 / mm_val) * 40.0)
+        page_h = round((297.0 / mm_val) * 40.0)
+        margin = round((12.0 / mm_val) * 40.0)
+        pl = ET.SubElement(defaults, "page-layout")
+        ET.SubElement(pl, "page-height").text = str(page_h)
+        ET.SubElement(pl, "page-width").text = str(page_w)
+        pm = ET.SubElement(pl, "page-margins", type="both")
+        for tag in ("left-margin", "right-margin", "top-margin", "bottom-margin"):
+            ET.SubElement(pm, tag).text = str(margin)
+
+    # 2. Créditos visuales en página 1 (título, subtítulo, compositor) para MuseScore y Verovio
+    for old_c in list(root.findall("credit")):
+        root.remove(old_c)
+
+    mm_val = float(mm_el.text)
+    page_w = round((210.0 / mm_val) * 40.0)
+    page_h = round((297.0 / mm_val) * 40.0)
+    insert_pos = list(root).index(defaults) + 1 if defaults in list(root) else 0
+
+    credits_to_add: list[tuple[str, str, int, int, str, int]] = []
+    if title:
+        credits_to_add.append(("title", title, page_w // 2, page_h - 140, "center", 22))
+    if subtitle:
+        credits_to_add.append(("subtitle", subtitle, page_w // 2, page_h - 210, "center", 13))
+    if composer:
+        credits_to_add.append(("composer", composer, page_w - 110, page_h - 260, "right", 11))
+
+    for c_type, c_text, cx, cy, justify, fsize in credits_to_add:
+        cred = ET.Element("credit", page="1")
+        ET.SubElement(cred, "credit-type").text = c_type
+        cw = ET.SubElement(
+            cred,
+            "credit-words",
+            {
+                "default-x": str(cx),
+                "default-y": str(cy),
+                "justify": justify,
+                "valign": "top",
+                "font-size": str(fsize),
+            },
+        )
+        cw.text = c_text
+        root.insert(insert_pos, cred)
+        insert_pos += 1
+
+    # 3. Ocultar pentagramas completamente vacíos en sistemas de solo acompañamiento (print-object="no")
+    # y volver a mostrarlos cuando la voz entra (print-object="yes").
+    for p_idx, part_el in enumerate(root.findall("part")):
+        hide_set = hidden_measures_by_part_idx.get(p_idx, set())
+        show_set = shown_measures_by_part_idx.get(p_idx, set())
+        if not hide_set and not show_set:
+            continue
+        for m_el in part_el.findall("measure"):
+            try:
+                m_num = int(m_el.attrib.get("number", "-999"))
+            except ValueError:
+                continue
+            if m_num in hide_set or m_num in show_set:
+                attrs = m_el.find("attributes")
+                if attrs is None:
+                    attrs = ET.Element("attributes")
+                    m_el.insert(0, attrs)
+                sd = attrs.find("staff-details")
+                if sd is None:
+                    sd = ET.SubElement(attrs, "staff-details")
+                sd.attrib["print-object"] = "no" if m_num in hide_set else "yes"
+
+    ET.indent(root, space="  ")
+    body = ET.tostring(root, encoding="unicode")
+    header = '<?xml version="1.0" encoding="utf-8"?>\n'
+    if doctype:
+        header += f"{doctype}\n"
+    xml_path.write_text(header + body + "\n", encoding="utf-8")
 
 
 def _dominant_measure_count(staff_measures: list[list[stream.Measure]]) -> int:
@@ -251,6 +380,7 @@ def assemble_score(
     for slot in range(max_staves):
         p = stream.Part(id=f"P{slot + 1}")
         p.partName = _part_label(slot, max_staves)
+        p.partAbbreviation = _part_abbrev(slot, max_staves)
         parts.append(p)
 
     current_measure_no = 1
@@ -259,6 +389,9 @@ def assemble_score(
     lyrics_attached = 0
     measure_refs: list[MeasureVisualRef] = []
     bars_since_break = 0
+    hidden_measures_by_part: dict[int, set[int]] = {}
+    shown_measures_by_part: dict[int, set[int]] = {}
+    was_hidden: dict[int, bool] = dict.fromkeys(range(max_staves), False)
 
     for sys_idx, (sys_items, slots, raw_measures) in enumerate(system_payloads):
         n_measures = _dominant_measure_count(raw_measures)
@@ -300,6 +433,14 @@ def assemble_score(
 
         for slot in range(max_staves):
             entry = slot_to_item.get(slot)
+            # Controlar visibilidad del pentagrama en sistemas donde esta voz no existe (solo piano/acompañamiento)
+            if entry is None:
+                if not was_hidden[slot]:
+                    hidden_measures_by_part.setdefault(slot, set()).add(current_measure_no)
+                    was_hidden[slot] = True
+            elif was_hidden[slot]:
+                shown_measures_by_part.setdefault(slot, set()).add(current_measure_no)
+                was_hidden[slot] = False
             sys_built_measures: list[stream.Measure] = []
             for m_offset in range(n_measures):
                 m_num = current_measure_no + m_offset
@@ -397,6 +538,15 @@ def assemble_score(
 
     out_xml.parent.mkdir(parents=True, exist_ok=True)
     score.write("musicxml", fp=str(out_xml))
+    _postprocess_musicxml_layout(
+        out_xml,
+        title=eff_title,
+        subtitle=score_metadata.subtitle if score_metadata else None,
+        composer=score_metadata.composer if score_metadata else None,
+        max_staves=max_staves,
+        hidden_measures_by_part_idx=hidden_measures_by_part,
+        shown_measures_by_part_idx=shown_measures_by_part,
+    )
 
     clefs_readable = {
         _part_label(s, max_staves): f"{sig}{ln}" + ("-8vb" if oc == -1 else "")

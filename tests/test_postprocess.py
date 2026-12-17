@@ -66,6 +66,10 @@ def test_split_box_into_syllables_and_filter_dynamics() -> None:
     ]
     assert all(0.0 <= t.x_rel <= 0.4 for t in toks)
 
+    # Sinalefa con '_': u-na_es-ta-bli-a, debe mantenerse en 5 sílabas (na‿es en una sola nota)
+    elision = _split_box_into_syllables("en u-na_es-ta-bli-a,", 0.0, 400.0, 1000.0)
+    assert [t.text for t in elision] == ["en", "u", "na\u203fes", "ta", "bli", "a,"]
+
 
 def test_monotonic_align_and_attach_lyrics_skips_tied_notes() -> None:
     m1 = stream.Measure(number=1)

@@ -109,10 +109,11 @@ def _split_box_into_syllables(text: str, x0: float, x1: float, band_width: float
     if not raw or band_width <= 0:
         return []
 
-    # Normalizar guiones rodeados de espacios ("Vos - tre" -> "Vos-tre"), comas pegadas ("fum,fum") y barras bajas
+    # Normalizar guiones rodeados de espacios ("Vos - tre" -> "Vos-tre") y comas pegadas ("fum,fum").
+    # IMPORTANTE: el guion bajo '_' representa sinalefa musical (ej. "u-na_es-ta-bli-a" -> "na‿es" es UNA sola sílaba).
     normalized = re.sub(r"\s*[-–—]\s*", "-", raw)
     normalized = re.sub(r",(?=\S)", ", ", normalized)
-    normalized = normalized.replace("_", " ")
+    normalized = re.sub(r"\s*_\s*", "\u203f", normalized)
     normalized = re.sub(r"[|~]+", "", normalized).strip()
     if not normalized:
         return []
