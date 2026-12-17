@@ -6,7 +6,7 @@ import base64
 import html
 import io
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,7 @@ class MeasureVisualResult:
     ink_similarity: float
     suspicious: bool
     audit_issues: list[str]
+    hints: list[str] = field(default_factory=list)
     orig_b64: str = ""
     rendered_b64: str = ""
 
@@ -137,34 +138,83 @@ def _max_shifted_pearson(a: np.ndarray, b: np.ndarray, max_shift: int = 14) -> f
     return best
 
 
-def compare_measure_images(orig_img: Image.Image, ren_img: Image.Image) -> tuple[float, float, float, float]:
-    """Calcula `(optical_score, x_corr, sim_2d, ink_sim)` entre el compás original y el renderizado.
+def _count_profile_peaks(profile: np.ndarray) -> int:
+    """Cuenta picos horizontales (eventos musicales / grupos de notas) en un perfil de tinta suavizado."""
+    p_max = float(profile.max())
+    if p_max < 15.0:
+        return 0
+    thr = max(12.0, p_max * 0.25)
+    above = profile >= thr
+    peaks = 0
+    in_peak = False
+    for flag in above:
+        if flag and not in_peak:
+            in_peak = True
+            peaks += 1
+        elif not flag and in_peak:
+            in_peak = False
+    return peaks
 
-    En `ren_img` (Verovio), las clases SVG `.clef`, `.keySig` y `.meterSig` ya vienen ocultas
-    cuando se renderiza para comparación, por lo que ambos recortes contienen únicamente notas y silencios.
+
+def compare_measure_images(
+    orig_img: Image.Image,
+    ren_img: Image.Image,
+    *,
+    is_whole_rest: bool = False,
+) -> tuple[float, float, float, float, list[str]]:
+    """Calcula `(optical_score, x_corr, sim_2d, ink_sim, hints)` entre el compás original y el renderizado.
+
+    Robusto frente a diferencias de tipografía entre editoriales y Verovio:
+    - Trata limpiamente los compases de silencio de compás completo.
+    - Compara masas suavizadas (radius=4.5), perfil horizontal tolerante a desplazamiento (±18 px)
+      y número de eventos musicales (picos de tinta).
     """
     orig_bin = _extract_symbol_mask(orig_img, drop_left_fraction=0.0)
     ren_bin = _extract_symbol_mask(ren_img, drop_left_fraction=0.0)
+    ink_o = float(orig_bin.mean())
+    ink_r = float(ren_bin.mean())
+    hints: list[str] = []
+
+    # Caso especial: compás de silencio de compás completo en el MusicXML generado
+    if is_whole_rest:
+        if ink_o < 0.045:
+            return 95.0, 1.0, 1.0, 1.0, []
+        hints.append("El original parece contener notas, pero el compás generado es un silencio completo")
+        return 18.0, 0.0, 0.0, 0.15, hints
 
     orig_blur = np.asarray(
-        Image.fromarray((orig_bin * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=3.0)),
+        Image.fromarray((orig_bin * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=4.5)),
         dtype=np.float32,
     )
     ren_blur = np.asarray(
-        Image.fromarray((ren_bin * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=3.0)),
+        Image.fromarray((ren_bin * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=4.5)),
         dtype=np.float32,
     )
 
-    x_corr = _max_shifted_pearson(orig_blur.mean(axis=0), ren_blur.mean(axis=0), max_shift=14)
+    prof_o = orig_blur.mean(axis=0)
+    prof_r = ren_blur.mean(axis=0)
+    x_corr = _max_shifted_pearson(prof_o, prof_r, max_shift=18)
     sim_2d = _pearson(orig_blur, ren_blur)
 
-    ink_o = float(orig_bin.mean())
-    ink_r = float(ren_bin.mean())
+    peaks_o = _count_profile_peaks(prof_o)
+    peaks_r = _count_profile_peaks(prof_r)
+    if max(peaks_o, peaks_r) == 0:
+        event_sim = 1.0
+    else:
+        diff_peaks = abs(peaks_o - peaks_r)
+        event_sim = max(0.0, 1.0 - diff_peaks / max(peaks_o, peaks_r))
+        if diff_peaks >= 2:
+            hints.append(
+                f"Posible nota o silencio perdido/añadido (original ~{peaks_o} bloques, generado ~{peaks_r})"
+            )
+
     ink_sim = 1.0 - abs(ink_o - ink_r) / max(ink_o, ink_r, 1e-4)
     ink_sim = max(0.0, min(1.0, ink_sim))
+    if ink_sim < 0.45:
+        hints.append("Diferencia notable de densidad musical (posibles acordes o notas omitidas)")
 
-    score = 100.0 * (0.45 * max(0.0, x_corr) + 0.30 * max(0.0, sim_2d) + 0.25 * ink_sim)
-    return round(score, 1), round(x_corr, 3), round(sim_2d, 3), round(ink_sim, 3)
+    score = 100.0 * (0.40 * max(0.0, x_corr) + 0.30 * event_sim + 0.15 * max(0.0, sim_2d) + 0.15 * ink_sim)
+    return round(score, 1), round(x_corr, 3), round(sim_2d, 3), round(ink_sim, 3), hints
 
 
 def _render_single_measure_verovio(
@@ -246,6 +296,8 @@ def _write_visual_diff_html(
         badge_cls = "bad" if r.optical_score < threshold else ("warn" if r.optical_score < 75 else "ok")
         issues_html = "".join(
             f'<span class="issue">{html.escape(iss)}</span>' for iss in r.audit_issues
+        ) + "".join(
+            f'<span class="hint">{html.escape(h)}</span>' for h in r.hints
         )
         cards_html.append(
             f"""<article class="card" data-suspicious="{str(r.suspicious).lower()}" data-part="{html.escape(r.part_name)}" data-score="{r.optical_score}" data-order="{idx}">
@@ -284,6 +336,9 @@ def _write_visual_diff_html(
   .badge.warn {{ background: #fef3c7; color: #92400e; }}
   .badge.bad {{ background: #fee2e2; color: #991b1b; }}
   .issue {{ background: #fee2e2; color: #991b1b; padding: 2px 8px; border-radius: 6px; font-size: 0.8rem; }}
+  .hint {{ background: #fef3c7; color: #92400e; padding: 2px 8px; border-radius: 6px; font-size: 0.8rem; }}
+  .guide-link {{ margin-left: auto; font-size: 0.88rem; color: #1d4ed8; text-decoration: none; font-weight: 600; }}
+  .guide-link:hover {{ text-decoration: underline; }}
   .meta {{ color: #6b7280; font-size: 0.82rem; }}
   .row {{ margin-bottom: 6px; }}
   .row label {{ display: block; font-size: 0.78rem; color: #6b7280; margin-bottom: 2px; }}
@@ -305,6 +360,7 @@ def _write_visual_diff_html(
       <option value="score">Ordenar: mayor discrepancia primero</option>
       <option value="order">Ordenar: orden de partitura</option>
     </select>
+    <a class="guide-link" href="/manual-omr.html#comparador" target="_blank" rel="noopener">¿Cómo leer este informe? (Manual)</a>
   </div>
   <section class="grid" id="grid">
     {"".join(cards_html)}
@@ -346,7 +402,7 @@ def run_visual_verification(
     audit_report: AuditReport,
     out_html: Path,
     *,
-    suspicious_threshold: float = 42.0,
+    suspicious_threshold: float = 52.0,
 ) -> VisualVerifySummary:
     """Compara ópticamente cada compás del PDF original contra su renderizado Verovio."""
     import verovio
@@ -428,9 +484,16 @@ def run_visual_verification(
             hide_header_symbols=not ref.is_system_start,
         )
 
-        opt_score, x_corr, sim_2d, ink_sim = compare_measure_images(orig_crop, ren_music)
+        is_whole_rest = len(list(m_obj.recurse().notes)) == 0
+        opt_score, x_corr, sim_2d, ink_sim, hints = compare_measure_images(
+            orig_crop, ren_music, is_whole_rest=is_whole_rest
+        )
         m_issues = issues_map.get((ref.part_index, ref.measure_number), [])
-        is_suspicious = (opt_score < suspicious_threshold) or bool(m_issues)
+        # Marcar solo si tiene incidencia rítmica real (no solo salto de octava en teclado) o baja similitud óptica
+        has_rhythm_issue = any(
+            iss.startswith(("duration_short", "duration_long", "empty_measure")) for iss in m_issues
+        )
+        is_suspicious = (opt_score < suspicious_threshold) or has_rhythm_issue
 
         # Para la vista HTML, mostrar algo más de margen inferior en voces para ver también la letra original
         disp_y1 = min(ph, ref.y_bottom + round(ref.line_spacing * 4.2))
@@ -447,6 +510,7 @@ def run_visual_verification(
                 ink_similarity=ink_sim,
                 suspicious=is_suspicious,
                 audit_issues=m_issues,
+                hints=hints,
                 orig_b64=_img_to_b64_png(orig_disp),
                 rendered_b64=_img_to_b64_png(ren_display),
             )

@@ -167,8 +167,14 @@ def test_compare_measure_images_distinguishes_same_vs_different() -> None:
     # Solo 1 punto en un sitio distinto -> debe puntuar claramente peor
     draw_b.ellipse((250, 20, 266, 34), fill=(0, 0, 0))
 
-    score_same, _, _, _ = compare_measure_images(img_a, img_a)
-    score_diff, _, _, _ = compare_measure_images(img_a, img_b)
+    score_same, _, _, _, _ = compare_measure_images(img_a, img_a)
+    score_diff, _, _, _, _ = compare_measure_images(img_a, img_b)
     assert score_same > score_diff
+
+    # Compás de silencio de compás completo sin tinta extra -> alta puntuación sin falso positivo
+    blank = Image.new("RGB", (300, 100), (255, 255, 255))
+    score_rest, _, _, _, hints_rest = compare_measure_images(blank, blank, is_whole_rest=True)
+    assert score_rest >= 90.0
+    assert hints_rest == []
 
 
