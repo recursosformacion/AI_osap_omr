@@ -41,8 +41,8 @@ def main() -> int:
     conv.add_argument(
         "--bars-per-system",
         type=int,
-        default=4,
-        help="Compases por sistema (<print new-system='yes'/>). 0 = respetar sistemas originales del PDF.",
+        default=0,
+        help="Compases por sistema (<print new-system='yes'/>). 0 = respetar sistemas originales del PDF (recomendado).",
     )
     conv.add_argument(
         "--no-visual-verify",

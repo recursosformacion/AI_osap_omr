@@ -138,10 +138,13 @@ def _max_shifted_pearson(a: np.ndarray, b: np.ndarray, max_shift: int = 14) -> f
 
 
 def compare_measure_images(orig_img: Image.Image, ren_img: Image.Image) -> tuple[float, float, float, float]:
-    """Calcula `(optical_score, x_corr, sim_2d, ink_sim)` entre el compás original y el renderizado."""
+    """Calcula `(optical_score, x_corr, sim_2d, ink_sim)` entre el compás original y el renderizado.
+
+    En `ren_img` (Verovio), las clases SVG `.clef`, `.keySig` y `.meterSig` ya vienen ocultas
+    cuando se renderiza para comparación, por lo que ambos recortes contienen únicamente notas y silencios.
+    """
     orig_bin = _extract_symbol_mask(orig_img, drop_left_fraction=0.0)
-    # En el compás aislado de Verovio (ya recortado a su ancho real), el ~30 % izquierdo es clave + armadura + compás
-    ren_bin = _extract_symbol_mask(ren_img, drop_left_fraction=0.30)
+    ren_bin = _extract_symbol_mask(ren_img, drop_left_fraction=0.0)
 
     orig_blur = np.asarray(
         Image.fromarray((orig_bin * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=3.0)),
@@ -172,8 +175,9 @@ def _render_single_measure_verovio(
     active_ts: meter.TimeSignature,
     *,
     strip_lyrics: bool = False,
+    hide_header_symbols: bool = False,
 ) -> Image.Image:
-    """Renderiza un único compás `music21` a imagen PNG usando Verovio + PyMuPDF."""
+    """Renderiza un único compás `music21` a imagen PNG usando Verovio + resvg-py."""
     mini_score = stream.Score()
     mini_part = stream.Part(id="P1")
     m_copy = deepcopy(m)
@@ -198,6 +202,13 @@ def _render_single_measure_verovio(
 
     tk.loadData(xml_str)
     svg = tk.renderToSVG(1)
+    if hide_header_symbols:
+        # Ocultar clave, armadura y compás en el SVG para comparar solo las notas/silencios del compás
+        svg = svg.replace(
+            "</defs>",
+            "</defs><style>.clef,.keySig,.meterSig{display:none !important;}</style>",
+            1,
+        )
     png_bytes = resvg_py.svg_to_bytes(svg_string=svg)
     rgba = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
     bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
@@ -402,9 +413,20 @@ def run_visual_verification(
             continue
         orig_crop = page_img.crop((x0, y0, x1, y1))
 
-        # Renderizar para comparación (sin letra para comparar solo música) y para vista HTML (con letra)
-        ren_music = _render_single_measure_verovio(tk, m_obj, cur_clef, cur_ks, cur_ts, strip_lyrics=True)
-        ren_display = _render_single_measure_verovio(tk, m_obj, cur_clef, cur_ks, cur_ts, strip_lyrics=False)
+        # Renderizar para comparación (sin letra ni clave/armadura/compás) y para vista HTML (con letra;
+        # ocultando clave/armadura/compás en compases interiores para igualar el aspecto del PDF original)
+        ren_music = _render_single_measure_verovio(
+            tk, m_obj, cur_clef, cur_ks, cur_ts, strip_lyrics=True, hide_header_symbols=True
+        )
+        ren_display = _render_single_measure_verovio(
+            tk,
+            m_obj,
+            cur_clef,
+            cur_ks,
+            cur_ts,
+            strip_lyrics=False,
+            hide_header_symbols=not ref.is_system_start,
+        )
 
         opt_score, x_corr, sim_2d, ink_sim = compare_measure_images(orig_crop, ren_music)
         m_issues = issues_map.get((ref.part_index, ref.measure_number), [])

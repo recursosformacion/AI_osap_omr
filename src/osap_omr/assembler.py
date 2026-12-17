@@ -42,6 +42,7 @@ class MeasureVisualRef:
     y_top: int
     y_bottom: int
     line_spacing: float
+    is_system_start: bool = False
 
 
 @dataclass
@@ -202,7 +203,7 @@ def assemble_score(
     score_metadata: ScoreMetadata | None = None,
     key_override: str | None = None,
     extract_lyrics: bool = True,
-    bars_per_system: int = 4,
+    bars_per_system: int = 0,
 ) -> AssemblySummary:
     """Ensambla todos los pentagramas procesados en un único MusicXML alineado con consenso Fase 2."""
     grouped: dict[tuple[int, int], list[StaffOmrResult]] = {}
@@ -367,6 +368,7 @@ def assemble_score(
                                 y_top=crop.page_y_top,
                                 y_bottom=crop.page_y_bottom,
                                 line_spacing=crop.line_spacing,
+                                is_system_start=(m_offset == 0),
                             )
                         )
 
