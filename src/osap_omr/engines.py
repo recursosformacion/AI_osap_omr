@@ -17,6 +17,9 @@ def run_homr(image_path: Path, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     # homr escribe <stem>.musicxml junto a la imagen de entrada; copiamos o ejecutamos en out_dir
     work_img = (out_dir / image_path.name).resolve()
+    expected = work_img.with_suffix(".musicxml")
+    if expected.is_file():
+        return expected
     if work_img != image_path.resolve():
         shutil.copy2(image_path, work_img)
 

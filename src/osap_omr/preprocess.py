@@ -57,12 +57,46 @@ def detect_staff_line_peaks(gray: np.ndarray) -> int:
     return peaks
 
 
+def deskew_score_image(gray_img: Image.Image) -> tuple[Image.Image, float]:
+    """Endereza una partitura escaneada (-2.5°..+2.5°) maximizando la nitidez horizontal de pentagramas."""
+    # Reducir a ~700 px de ancho para buscar el ángulo óptimo en <30 ms
+    scale = 700.0 / max(1, gray_img.width)
+    small = gray_img.resize(
+        (max(1, int(gray_img.width * scale)), max(1, int(gray_img.height * scale))),
+        Image.Resampling.BILINEAR,
+    )
+    best_angle = 0.0
+    best_score = -1.0
+    for tenths in range(-25, 26, 2):
+        angle = tenths / 10.0
+        rot = small.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=255)
+        arr = (np.asarray(rot) < 185).astype(np.float32)
+        score = float(np.var(arr.mean(axis=1)))
+        if score > best_score:
+            best_score = score
+            best_angle = angle
+    # Ajuste fino alrededor del mejor ángulo (±0.3° en pasos de 0.1°)
+    center = round(best_angle * 10)
+    for tenths in range(center - 3, center + 4):
+        angle = tenths / 10.0
+        rot = small.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=255)
+        arr = (np.asarray(rot) < 185).astype(np.float32)
+        score = float(np.var(arr.mean(axis=1)))
+        if score > best_score:
+            best_score = score
+            best_angle = angle
+    if abs(best_angle) < 0.05:
+        return gray_img, 0.0
+    rotated = gray_img.rotate(best_angle, resample=Image.Resampling.BICUBIC, fillcolor=255)
+    return rotated, best_angle
+
+
 def clean_score_image(img: Image.Image) -> Image.Image:
-    """Normaliza contraste y convierte a escala de grises limpia sin destruir trazos finos."""
+    """Normaliza contraste, endereza escaneo y convierte a escala de grises limpia."""
     gray = ImageOps.grayscale(img)
-    # Autocontraste suave (1% recorte) para limpiar papel amarillento o sombras de escáner
     enhanced = ImageOps.autocontrast(gray, cutoff=1)
-    return enhanced
+    deskewed, _ = deskew_score_image(enhanced)
+    return deskewed
 
 
 def prepare_pdf_pages(

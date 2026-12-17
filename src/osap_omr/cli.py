@@ -1,4 +1,4 @@
-"""CLI de `osap-omr`: convierte un PDF musical en MusicXML + informe de confianza."""
+"""CLI de `osap-omr`: convierte un PDF musical en MusicXML ensamblado + informe de confianza."""
 
 from __future__ import annotations
 
@@ -7,7 +7,12 @@ import json
 import time
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
+from osap_omr.assembler import StaffOmrResult, assemble_score
 from osap_omr.engines import OmrEngineError, run_engine
+from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
 
@@ -15,7 +20,7 @@ from osap_omr.preprocess import prepare_pdf_pages
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="osap-omr",
-        description="Pipeline OMR híbrido para OpenMusicRepository (preprocesado + OMR + auditoría).",
+        description="Pipeline OMR híbrido para OpenMusicRepository (preprocesado + segmentación + OMR + auditoría).",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -25,6 +30,12 @@ def main() -> int:
     conv.add_argument("--pages", default=None, help="Rango de páginas 1-based (ej. '1', '1-3', 'all').")
     conv.add_argument("--engine", default="homr", choices=["homr", "audiveris"], help="Motor OMR.")
     conv.add_argument("--dpi", type=int, default=300, help="Resolución de renderizado PDF.")
+    conv.add_argument("--key", default=None, help="Armadura opcional (ej. 'G', 'F', 'Bb', 'D') para corregir OMR.")
+    conv.add_argument(
+        "--whole-page",
+        action="store_true",
+        help="Pasar la página entera al motor OMR sin segmentar por pentagramas.",
+    )
     conv.add_argument(
         "--force-all-pages",
         action="store_true",
@@ -32,64 +43,108 @@ def main() -> int:
     )
 
     args = parser.parse_args()
-    if args.cmd == "convert":
-        t0 = time.perf_counter()
-        pages_dir = args.out / "pages"
-        omr_dir = args.out / "omr"
-        prepared = prepare_pdf_pages(args.pdf, pages_dir, pages_spec=args.pages, dpi=args.dpi)
-        print(f"PDF: {args.pdf.name} | páginas preparadas: {len(prepared)}")
+    if args.cmd != "convert":
+        return 1
 
+    t0 = time.perf_counter()
+    pages_dir = args.out / "pages"
+    staves_dir = args.out / "staves"
+    omr_dir = args.out / "omr"
+    prepared = prepare_pdf_pages(args.pdf, pages_dir, pages_spec=args.pages, dpi=args.dpi)
+    print(f"PDF: {args.pdf.name} | páginas preparadas: {len(prepared)}")
+
+    if args.whole_page:
         summary: list[dict[str, object]] = []
         for p in prepared:
             if not p.has_staves and not args.force_all_pages:
-                print(
-                    f"  [pág {p.page_number}] omitida (sin pentagramas detectados, picos={p.staff_line_peaks})"
-                )
-                summary.append({"page": p.page_number, "skipped": True, "reason": "no_staves"})
+                print(f"  [pág {p.page_number}] omitida (sin pentagramas)")
+                summary.append({"page": p.page_number, "skipped": True})
                 continue
-
-            print(
-                f"  [pág {p.page_number}] {p.width}x{p.height} px (picos={p.staff_line_peaks}) -> ejecutando {args.engine}..."
-            )
             t_page = time.perf_counter()
             try:
                 xml_path = run_engine(args.engine, p.image_path, omr_dir)
                 report = audit_musicxml(xml_path)
                 elapsed = round(time.perf_counter() - t_page, 1)
                 print(
-                    f"    OK en {elapsed}s | partes={report.parts_count} compases={report.total_measures} "
-                    f"notas={report.total_notes} exactitud_ritmica={report.rhythm_accuracy_pct}% "
-                    f"incidencias={len(report.issues)}"
+                    f"  [pág {p.page_number}] OK en {elapsed}s | partes={report.parts_count} "
+                    f"compases={report.total_measures} exactitud_ritmica={report.rhythm_accuracy_pct}%"
                 )
-                summary.append(
-                    {
-                        "page": p.page_number,
-                        "elapsed_s": elapsed,
-                        "xml": str(xml_path),
-                        "report": report.to_dict(),
-                    }
-                )
+                summary.append({"page": p.page_number, "elapsed_s": elapsed, "xml": str(xml_path), "report": report.to_dict()})
             except OmrEngineError as exc:
-                print(f"    ERROR OMR: {exc}")
+                print(f"  [pág {p.page_number}] ERROR: {exc}")
                 summary.append({"page": p.page_number, "error": str(exc)})
-
         report_path = args.out / "audit_report.json"
-        report_path.write_text(
-            json.dumps(
-                {
-                    "pdf": str(args.pdf),
-                    "engine": args.engine,
-                    "total_elapsed_s": round(time.perf_counter() - t0, 1),
-                    "pages": summary,
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        print(f"Informe guardado en: {report_path}")
+        report_path.write_text(json.dumps({"pdf": str(args.pdf), "pages": summary}, indent=2, ensure_ascii=False), encoding="utf-8")
         return 0
-    return 1
+
+    # Modo segmentado por sistemas y pentagramas (Fase 1)
+    staff_results: list[StaffOmrResult] = []
+    layout_summary: list[dict[str, object]] = []
+
+    for p in prepared:
+        arr = np.asarray(Image.open(p.image_path).convert("L"))
+        staves = detect_staves(arr)
+        systems = group_staves_into_systems(arr, staves)
+        if not systems and not args.force_all_pages:
+            print(f"  [pág {p.page_number}] omitida (sin pentagramas detectados)")
+            layout_summary.append({"page": p.page_number, "skipped": True})
+            continue
+
+        sys_sizes = [len(s.staves) for s in systems]
+        print(f"  [pág {p.page_number}] {len(staves)} pentagramas en {len(systems)} sistemas {sys_sizes}")
+        crops = crop_staff_images(p.image_path, systems, staves_dir, p.page_number)
+        layout_summary.append({"page": p.page_number, "staves": len(staves), "systems": sys_sizes})
+
+        for sys_idx, staff_idx, crop_path in crops:
+            t_st = time.perf_counter()
+            try:
+                xml_path = run_engine(args.engine, crop_path, omr_dir)
+                staff_results.append(
+                    StaffOmrResult(
+                        page_number=p.page_number,
+                        system_index=sys_idx,
+                        staff_index=staff_idx,
+                        xml_path=xml_path,
+                    )
+                )
+                print(f"    p{p.page_number} sys{sys_idx + 1} st{staff_idx + 1}: OK ({round(time.perf_counter() - t_st, 1)}s)")
+            except OmrEngineError as exc:
+                print(f"    p{p.page_number} sys{sys_idx + 1} st{staff_idx + 1}: ERROR ({exc})")
+
+    assembled_xml = args.out / f"{args.pdf.stem}_assembled.musicxml"
+    assemble_score(
+        staff_results,
+        assembled_xml,
+        title=args.pdf.stem.replace("_", " ").title(),
+        key_override=args.key,
+    )
+    report = audit_musicxml(assembled_xml)
+    total_s = round(time.perf_counter() - t0, 1)
+    print(
+        f"\nENSAMBLADO en {total_s}s -> {assembled_xml}\n"
+        f"  partes={report.parts_count} | compases_totales={report.total_measures} "
+        f"| notas={report.total_notes} | exactitud_ritmica={report.rhythm_accuracy_pct}% "
+        f"| incidencias={len(report.issues)}"
+    )
+    report_path = args.out / "audit_report.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "pdf": str(args.pdf),
+                "engine": args.engine,
+                "mode": "segmented",
+                "total_elapsed_s": total_s,
+                "layout": layout_summary,
+                "assembled_xml": str(assembled_xml),
+                "report": report.to_dict(),
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    print(f"Informe guardado en: {report_path}")
+    return 0
 
 
 if __name__ == "__main__":
