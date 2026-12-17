@@ -12,7 +12,7 @@ A partir de una página limpia a ~300 DPI:
 from __future__ import annotations
 
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -53,6 +53,70 @@ class StaffCrop:
     staff_x_left: int
     staff_x_right: int
     line_spacing: float
+    page_image_path: Path | None = None
+    lyric_y0: int = 0
+    lyric_y1: int = 0
+    lyric_x0: int = 0
+    lyric_x1: int = 0
+    measure_bounds_x: list[int] = field(default_factory=list)
+
+
+def detect_system_measure_bounds(gray: np.ndarray, sys_band: SystemBand) -> list[int]:
+    """Detecta los límites horizontales `[x0, x1, ..., xN]` de cada compás real de un sistema.
+
+    Usa las barras de compás que cruzan el espacio blanco entre pentagramas conectados
+    (evitando confundir plicas de notas con barras de compás).
+    """
+    staves = sys_band.staves
+    if not staves:
+        return []
+    x_left = min(s.x_left for s in staves)
+    x_right = max(s.x_right for s in staves)
+    ls = float(np.median([s.line_spacing for s in staves]))
+    ink = (gray < 180).astype(np.uint8)
+    inner: list[int] = []
+
+    if len(staves) >= 2:
+        # Priorizar el par inferior (teclado MD-MI), donde las barras de compás siempre conectan limpiamente
+        pairs = [(staves[-2], staves[-1])] + [(staves[i], staves[i + 1]) for i in range(len(staves) - 2)]
+        for u, low in pairs:
+            y0, y1 = u.y_bottom + 4, low.y_top - 4
+            if y1 <= y0 + 10:
+                continue
+            strip = ink[y0:y1, x_left : x_right + 1]
+            strong = strip.mean(axis=0) >= 0.85
+            xs: list[int] = []
+            in_r = False
+            st0 = 0
+            for i, fl in enumerate(strong):
+                if fl and not in_r:
+                    in_r, st0 = True, i
+                elif not fl and in_r:
+                    in_r = False
+                    if (i - st0) <= 10:
+                        xs.append(x_left + (st0 + i - 1) // 2)
+            if in_r and (len(strong) - st0) <= 10:
+                xs.append(x_left + (st0 + len(strong) - 1) // 2)
+
+            merged: list[int] = []
+            for x in xs:
+                if not merged or (x - merged[-1]) > ls * 2.5:
+                    merged.append(x)
+                else:
+                    merged[-1] = x
+            cand = [x for x in merged if x > x_left + ls * 4.0]
+            if len(cand) >= 2:
+                inner = cand
+                break
+
+    # Si la primera barra está muy pegada al borde izquierdo (< 12% del ancho), es barra de repetición inicial (|:)
+    min_first_bar = x_left + int((x_right - x_left) * 0.12)
+    start_x = x_left + round(ls * 4.0)
+    if inner and inner[0] < min_first_bar:
+        start_x = inner.pop(0)
+    if not inner or inner[-1] < x_right - ls * 3.0:
+        inner.append(x_right)
+    return [start_x, *inner]
 
 
 def _find_horizontal_line_centers(ink: np.ndarray, min_density: float = 0.28) -> list[int]:
@@ -168,6 +232,7 @@ def crop_staff_images(
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     img = Image.open(page_image_path).convert("L")
+    gray_arr = np.asarray(img)
     w, h = img.size
 
     all_staves = [st for sys_band in systems for st in sys_band.staves]
@@ -175,11 +240,12 @@ def crop_staff_images(
 
     crops: list[StaffCrop] = []
     for sys_band in systems:
+        sys_measure_bounds = detect_system_measure_bounds(gray_arr, sys_band)
         for s_idx, st in enumerate(sys_band.staves):
             pos = flat_pos[st.index]
             pad = round(st.line_spacing * 4.5)
 
-            # No invadir el pentagrama superior ni inferior
+            # No invadir el pentagrama superior ni inferior en el recorte para OMR musical
             y0 = max(0, st.y_top - pad)
             if pos > 0:
                 prev_st = all_staves[pos - 1]
@@ -187,10 +253,17 @@ def crop_staff_images(
                 y0 = max(y0, mid_up)
 
             y1 = min(h, st.y_bottom + pad)
-            if pos + 1 < len(all_staves):
-                next_st = all_staves[pos + 1]
+            next_st = all_staves[pos + 1] if pos + 1 < len(all_staves) else None
+            if next_st is not None:
                 mid_down = (st.y_bottom + next_st.y_top) // 2
                 y1 = min(y1, mid_down)
+
+            # Banda de letra completa sobre la página original (sin cortar las letras por la mitad)
+            lyric_y0 = min(h, st.y_bottom + max(4, round(st.line_spacing * 0.45)))
+            if next_st is not None:
+                lyric_y1 = min(h, max(lyric_y0 + 16, next_st.y_top - round(st.line_spacing * 0.6)))
+            else:
+                lyric_y1 = min(h, st.y_bottom + round(st.line_spacing * 5.0))
 
             # Incluir margen izquierdo suficiente para clave/armadura/compás pero recortar texto marginal extremo
             x0 = max(0, st.x_left - round(st.line_spacing * 3.0))
@@ -214,6 +287,12 @@ def crop_staff_images(
                     staff_x_left=st.x_left - x0 + border,
                     staff_x_right=st.x_right - x0 + border,
                     line_spacing=st.line_spacing,
+                    page_image_path=page_image_path,
+                    lyric_y0=lyric_y0,
+                    lyric_y1=lyric_y1,
+                    lyric_x0=st.x_left,
+                    lyric_x1=st.x_right,
+                    measure_bounds_x=sys_measure_bounds,
                 )
             )
     return crops

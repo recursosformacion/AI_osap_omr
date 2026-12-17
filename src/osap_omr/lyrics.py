@@ -1,4 +1,4 @@
-"""OCR de letra coral y alineación monótona de sílabas a notas con `rapidocr-onnxruntime`."""
+"""OCR de letra coral compás a compás y alineación monótona de sílabas a notas."""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ _OCR_SINGLETON: Any = None
 @dataclass
 class LyricToken:
     text: str
-    x_rel: float  # posición horizontal normalizada [0.0, 1.0] dentro del pentagrama
+    x_rel: float  # posición horizontal normalizada [0.0, 1.0] dentro del compás o pentagrama
     syllabic: str = "single"  # "single" | "begin" | "middle" | "end"
     verse: int = 1
 
@@ -96,6 +96,9 @@ def _is_non_lyric(text: str) -> bool:
     # Números sueltos (números de compás o página) o solo puntuación
     if re.fullmatch(r"[\d\W_]+", cleaned):
         return True
+    # Caracteres aislados de ruido OCR que no son vocales/palabras reales
+    if len(cleaned) == 1 and cleaned.lower() not in {"a", "e", "i", "o", "u", "y"}:
+        return True
     low = cleaned.lower().strip("()[]*")
     return low in _NON_LYRIC_TOKENS
 
@@ -106,14 +109,14 @@ def _split_box_into_syllables(text: str, x0: float, x1: float, band_width: float
     if not raw or band_width <= 0:
         return []
 
-    # Normalizar guiones rodeados de espacios ("Vos - tre" -> "Vos-tre")
+    # Normalizar guiones rodeados de espacios ("Vos - tre" -> "Vos-tre"), comas pegadas ("fum,fum") y barras bajas
     normalized = re.sub(r"\s*[-–—]\s*", "-", raw)
-    # Limpiar caracteres basura en bordes
-    normalized = re.sub(r"[_|~]+", "", normalized).strip()
+    normalized = re.sub(r",(?=\S)", ", ", normalized)
+    normalized = normalized.replace("_", " ")
+    normalized = re.sub(r"[|~]+", "", normalized).strip()
     if not normalized:
         return []
 
-    # Dividir por espacios en palabras, preservando posición aproximada por índice de carácter
     total_chars = max(len(normalized), 1)
     box_w = max(x1 - x0, 1.0)
     tokens: list[LyricToken] = []
@@ -134,7 +137,6 @@ def _split_box_into_syllables(text: str, x0: float, x1: float, band_width: float
         if not parts:
             continue
 
-        # Posición de cada sub-sílaba dentro de la palabra
         sub_cursor = 0
         for p_idx, part in enumerate(parts):
             if _is_non_lyric(part):
@@ -169,67 +171,139 @@ def _split_box_into_syllables(text: str, x0: float, x1: float, band_width: float
     return tokens
 
 
-def extract_lyrics_from_crop(crop: StaffCrop, *, min_score: float = 0.45) -> list[LyricToken]:
-    """Extrae sílabas de letra coral bajo un pentagrama recortado usando RapidOCR."""
-    img = Image.open(crop.crop_path).convert("RGB")
+def _assign_verses_by_y(
+    boxes: list[tuple[int, float, float, float, float, str]],
+    line_gap: float,
+) -> list[tuple[int, int, float, float, float, str]]:
+    """Agrupa cajas `(m_idx, bx0, bx1, cell_w, y_center, text)` en estrofas consistentes (1, 2, ...)."""
+    if not boxes:
+        return []
+    ys = sorted(b[4] for b in boxes)
+    # Encontrar centros de línea (clusters en Y)
+    clusters: list[list[float]] = []
+    for y in ys:
+        if not clusters or (y - clusters[-1][0]) > line_gap:
+            clusters.append([y])
+        else:
+            clusters[-1].append(y)
+    # Descartar clusters espurios con 1 sola caja si hay clusters principales, y limitar a 2 estrofas
+    line_centers = [sum(c) / len(c) for c in clusters[:2]]
+
+    assigned: list[tuple[int, int, float, float, float, str]] = []
+    for m_idx, bx0, bx1, cell_w, yc, text in boxes:
+        verse = min(range(len(line_centers)), key=lambda i: abs(yc - line_centers[i])) + 1
+        # Ignorar si está muy lejos del centro de su estrofa (> line_gap)
+        if abs(yc - line_centers[verse - 1]) > line_gap * 1.1:
+            continue
+        assigned.append((m_idx, verse, bx0, bx1, cell_w, text))
+    return assigned
+
+
+def _fit_bounds_to_measures(bounds: list[int], expected_measures: int | None) -> list[int]:
+    """Si hay más segmentos detectados que compases reales, fusiona los segmentos más estrechos."""
+    fitted = list(bounds)
+    if expected_measures is None or expected_measures <= 0:
+        return fitted
+    while len(fitted) - 1 > expected_measures and len(fitted) > 2:
+        # Eliminar la barra interior que produce el segmento más estrecho
+        widths = [fitted[i + 1] - fitted[i] for i in range(len(fitted) - 1)]
+        min_idx = min(range(len(widths)), key=lambda i: widths[i])
+        # Si es el primer segmento, quitar fitted[1]; si es el último, quitar fitted[-2]; si no, su borde interno
+        if min_idx == 0:
+            fitted.pop(1)
+        elif min_idx == len(widths) - 1:
+            fitted.pop(-2)
+        else:
+            # Fusionar con el vecino más estrecho
+            if widths[min_idx - 1] <= widths[min_idx + 1]:
+                fitted.pop(min_idx)
+            else:
+                fitted.pop(min_idx + 1)
+    return fitted
+
+
+def extract_lyrics_by_measure(
+    crop: StaffCrop,
+    *,
+    expected_measures: int | None = None,
+    min_score: float = 0.55,
+) -> dict[int, list[LyricToken]]:
+    """Extrae sílabas compás a compás desde la imagen de página completa (sin mutilar letras)."""
+    if crop.page_image_path is None or not crop.page_image_path.is_file() or len(crop.measure_bounds_x) < 2:
+        return {}
+
+    img = Image.open(crop.page_image_path).convert("L")
     w, h = img.size
-
-    y0 = min(h, crop.staff_y_bottom + max(4, round(crop.line_spacing * 0.45)))
-    y1 = min(h - 10, crop.staff_y_bottom + round(crop.line_spacing * 4.2))
-    x0 = max(0, crop.staff_x_left)
-    x1 = min(w, crop.staff_x_right)
-    if (y1 - y0) < 16 or (x1 - x0) < 40:
-        return []
-
-    band = img.crop((x0, y0, x1, y1))
-    gray = np.asarray(band.convert("L"))
-    ink_ratio = float((gray < 185).mean())
-    if ink_ratio < 0.002:
-        return []
+    y0 = max(0, min(h, crop.lyric_y0))
+    y1 = max(0, min(h, crop.lyric_y1))
+    if (y1 - y0) < 16:
+        return {}
 
     ocr = _get_ocr()
-    result, _ = ocr(np.asarray(band))
-    if not result:
-        return []
+    bounds = _fit_bounds_to_measures(crop.measure_bounds_x, expected_measures)
+    raw_boxes: list[tuple[int, float, float, float, float, str]] = []
+    pad = 20
 
-    band_w = float(x1 - x0)
-    raw_boxes: list[tuple[float, float, float, str]] = []
-    for box, text, score in result:
-        if float(score) < min_score or not text or _is_non_lyric(str(text)):
+    for m_idx in range(len(bounds) - 1):
+        x0 = max(0, bounds[m_idx] + 4)
+        x1 = min(w, bounds[m_idx + 1] - 4)
+        if (x1 - x0) < 20:
             continue
-        xs = [float(pt[0]) for pt in box]
-        ys = [float(pt[1]) for pt in box]
-        raw_boxes.append((min(xs), max(xs), sum(ys) / len(ys), str(text)))
+
+        cell_gray = img.crop((x0, y0, x1, y1))
+        ink_ratio = float((np.asarray(cell_gray) < 185).mean())
+        if ink_ratio < 0.002:
+            continue
+
+        cell_rgb = cell_gray.convert("RGB")
+        scale = 1.6
+        cell_up = cell_rgb.resize(
+            (max(1, round(cell_rgb.width * scale)), max(1, round(cell_rgb.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+        canvas = Image.new("RGB", (cell_up.width + 2 * pad, cell_up.height + 2 * pad), (255, 255, 255))
+        canvas.paste(cell_up, (pad, pad))
+
+        result, _ = ocr(np.asarray(canvas), use_cls=False)
+        if not result:
+            continue
+
+        cell_w = float(x1 - x0)
+        for box, text, score in result:
+            if float(score) < min_score or not text or _is_non_lyric(str(text)):
+                continue
+            xs = [(float(pt[0]) - pad) / scale for pt in box]
+            ys = [(float(pt[1]) - pad) / scale for pt in box]
+            bx0 = max(0.0, min(xs))
+            bx1 = min(cell_w, max(xs))
+            yc = sum(ys) / len(ys)
+            raw_boxes.append((m_idx, bx0, bx1, cell_w, yc, str(text)))
 
     if not raw_boxes:
-        return []
+        return {}
 
-    # Agrupar por líneas verticales (estrofa 1, estrofa 2...) si hay >1 línea clara separada >= 1.2 * line_spacing
-    raw_boxes.sort(key=lambda item: item[2])
     line_gap = max(14.0, crop.line_spacing * 1.15)
-    lines: list[list[tuple[float, float, float, str]]] = []
-    for b in raw_boxes:
-        if not lines or abs(b[2] - lines[-1][0][2]) > line_gap:
-            lines.append([b])
-        else:
-            lines[-1].append(b)
+    assigned = _assign_verses_by_y(raw_boxes, line_gap)
 
-    tokens: list[LyricToken] = []
-    for verse_idx, line_boxes in enumerate(lines[:3], start=1):
-        line_boxes.sort(key=lambda item: item[0])
-        for bx0, bx1, _by, text in line_boxes:
-            for tok in _split_box_into_syllables(text, bx0, bx1, band_w):
-                tok.verse = verse_idx
-                tokens.append(tok)
+    by_measure: dict[int, list[LyricToken]] = {}
+    for m_idx, verse, bx0, bx1, cell_w, text in assigned:
+        for tok in _split_box_into_syllables(text, bx0, bx1, cell_w):
+            tok.verse = verse
+            by_measure.setdefault(m_idx, []).append(tok)
 
-    return tokens
+    for tokens in by_measure.values():
+        tokens.sort(key=lambda t: (t.verse, t.x_rel))
+    return by_measure
 
 
-def _collect_singable_notes(measures: list[stream.Measure]) -> list[tuple[float, note.NotRest]]:
+def _collect_singable_notes(
+    measures: list[stream.Measure],
+    *,
+    left_margin: float = 0.08,
+) -> list[tuple[float, note.NotRest]]:
     """Devuelve lista de `(posición_óptica_normalizada, nota)` para notas cantables.
 
-    En grabado musical el ancho horizontal de una figura crece aproximadamente como `dur ** 0.5`
-    (una blanca ocupa ~1.5x una corchea, no 4x), lo que alinea mucho mejor las sílabas OCR.
+    En grabado musical el ancho horizontal de una figura crece aproximadamente como `dur ** 0.5`.
     """
     entries: list[tuple[float, note.NotRest]] = []
     optical_x = 0.0
@@ -240,15 +314,16 @@ def _collect_singable_notes(measures: list[stream.Measure]) -> list[tuple[float,
             if isinstance(el, (note.Note, chord.Chord)) and (
                 el.tie is None or el.tie.type not in ("stop", "continue")
             ):
-                entries.append((optical_x + width * 0.2, el))
+                entries.append((optical_x + width * 0.25, el))
             optical_x += width
-        optical_x += 0.35  # ancho visual aproximado de la barra de compás
+        if len(measures) > 1:
+            optical_x += 0.35
 
     if not entries or optical_x <= 0:
         return []
 
-    # Desplazamiento inicial (~8%) porque clave + armadura + compás ocupan el extremo izquierdo del pentagrama
-    return [(0.08 + 0.90 * (pos / optical_x), el) for pos, el in entries]
+    span = max(0.1, 0.96 - left_margin)
+    return [(left_margin + span * (pos / optical_x), el) for pos, el in entries]
 
 
 def _monotonic_align(token_xs: list[float], note_xs: list[float]) -> list[int]:
@@ -286,11 +361,16 @@ def _monotonic_align(token_xs: list[float], note_xs: list[float]) -> list[int]:
     return assignment
 
 
-def attach_lyrics_to_measures(measures: list[stream.Measure], tokens: list[LyricToken]) -> int:
+def attach_lyrics_to_measures(
+    measures: list[stream.Measure],
+    tokens: list[LyricToken],
+    *,
+    left_margin: float = 0.08,
+) -> int:
     """Inyecta los `LyricToken` como `<lyric>` de `music21` en las notas cantables de los compases."""
     if not tokens or not measures:
         return 0
-    singable = _collect_singable_notes(measures)
+    singable = _collect_singable_notes(measures, left_margin=left_margin)
     if not singable:
         return 0
 
@@ -302,7 +382,6 @@ def attach_lyrics_to_measures(measures: list[stream.Measure], tokens: list[Lyric
     attached = 0
     for verse, v_tokens in sorted(by_verse.items()):
         v_tokens.sort(key=lambda t: t.x_rel)
-        # Si hay más tokens que notas, quedarnos con los len(singable) más centrados
         effective = v_tokens[: len(singable)]
         mapping = _monotonic_align([t.x_rel for t in effective], note_xs)
         for tok, note_idx in zip(effective, mapping, strict=False):
@@ -310,4 +389,16 @@ def attach_lyrics_to_measures(measures: list[stream.Measure], tokens: list[Lyric
             lyr = note.Lyric(text=tok.text, number=verse, syllabic=tok.syllabic)
             target_note.lyrics.append(lyr)
             attached += 1
+    return attached
+
+
+def attach_lyrics_by_measure(
+    measures: list[stream.Measure],
+    tokens_by_measure: dict[int, list[LyricToken]],
+) -> int:
+    """Alinea las sílabas de cada compás estrictamente dentro de su compás correspondiente."""
+    attached = 0
+    for m_idx, tokens in sorted(tokens_by_measure.items()):
+        if 0 <= m_idx < len(measures) and tokens:
+            attached += attach_lyrics_to_measures([measures[m_idx]], tokens, left_margin=0.02)
     return attached

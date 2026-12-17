@@ -18,7 +18,7 @@ from pathlib import Path
 from music21 import clef, converter, key, meter, note, stream
 
 from osap_omr.layout import StaffCrop
-from osap_omr.lyrics import attach_lyrics_to_measures, extract_lyrics_from_crop
+from osap_omr.lyrics import attach_lyrics_by_measure, extract_lyrics_by_measure
 
 
 @dataclass
@@ -248,6 +248,25 @@ def assemble_score(
             last_ts = sys_ts
         bar_ql = float(last_ts.barDuration.quarterLength)
 
+        # Detectar anacrusa inicial (pickup measure): si el compás 0 es parcial (<85% del compás),
+        # se numera como 0 (estándar MusicXML) para que la numeración de compases coincida con el original.
+        is_pickup_start = False
+        if sys_idx == 0:
+            first_durs = [float(ms[0].highestTime) for ms in raw_measures if ms]
+            if first_durs:
+                first_durs.sort()
+                med_first = first_durs[len(first_durs) // 2]
+                if 0.0 < med_first < bar_ql * 0.85:
+                    is_pickup_start = True
+                    current_measure_no = 0
+                    pickup_ql = med_first
+                else:
+                    pickup_ql = bar_ql
+            else:
+                pickup_ql = bar_ql
+        else:
+            pickup_ql = bar_ql
+
         slot_to_item: dict[int, tuple[StaffOmrResult, list[stream.Measure]]] = {
             slot: (sys_items[i], raw_measures[i]) for i, slot in enumerate(slots)
         }
@@ -278,9 +297,10 @@ def assemble_score(
                             m_copy.insert(0, deepcopy(last_ts))
                     sys_built_measures.append(m_copy)
                 else:
+                    rest_ql = pickup_ql if (is_pickup_start and m_offset == 0) else bar_ql
                     rest_m = _make_rest_measure(
                         m_num,
-                        bar_ql,
+                        rest_ql,
                         include_ts=last_ts if (sys_idx == 0 and m_offset == 0) or (ts_changed and m_offset == 0) else None,
                     )
                     if sys_idx == 0 and m_offset == 0:
@@ -289,11 +309,11 @@ def assemble_score(
                         rest_m.insert(0, deepcopy(global_ks))
                     sys_built_measures.append(rest_m)
 
-            # Inyectar letra OCR en partes vocales que tengan recorte de imagen
+            # Inyectar letra OCR compás a compás en partes vocales que tengan recorte de página
             if extract_lyrics and entry is not None and entry[0].crop is not None and _is_vocal_slot(slot, max_staves):
-                tokens = extract_lyrics_from_crop(entry[0].crop)
-                if tokens:
-                    lyrics_attached += attach_lyrics_to_measures(sys_built_measures, tokens)
+                tokens_by_m = extract_lyrics_by_measure(entry[0].crop, expected_measures=n_measures)
+                if tokens_by_m:
+                    lyrics_attached += attach_lyrics_by_measure(sys_built_measures, tokens_by_m)
 
             for m_built in sys_built_measures:
                 parts[slot].append(m_built)

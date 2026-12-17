@@ -7,7 +7,12 @@ from pathlib import Path
 from music21 import converter, meter, note, stream, tie
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
-from osap_omr.lyrics import _monotonic_align, _split_box_into_syllables, attach_lyrics_to_measures
+from osap_omr.lyrics import (
+    _fit_bounds_to_measures,
+    _monotonic_align,
+    _split_box_into_syllables,
+    attach_lyrics_to_measures,
+)
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import parse_page_spec
 
@@ -132,3 +137,13 @@ def test_assemble_score_uses_consensus_key_meter_and_clef(tmp_path: Path) -> Non
 
     parsed = converter.parse(str(out_xml))
     assert len(parsed.parts) == 3
+
+
+def test_fit_bounds_to_measures_merges_narrowest_segment() -> None:
+    # 5 segmentos (4 normales + 1 estrecho en [1744..1924]) -> debe fusionar a 4 compases
+    bounds = [141, 776, 1268, 1744, 1924, 2214]
+    fitted = _fit_bounds_to_measures(bounds, 4)
+    assert len(fitted) == 5
+    assert fitted[0] == 141
+    assert fitted[-1] == 2214
+
