@@ -1,0 +1,284 @@
+"""Microservicio HTTP interno de `osap-omr` para integración con `osap-api`.
+
+Expone una cola asíncrona en segundo plano (1 worker secuencial para no saturar CPU):
+- `GET  /v1/health`
+- `POST /v1/jobs`              (sube un PDF y encola conversión)
+- `GET  /v1/jobs/{job_id}`     (estado, progreso y resumen de auditoría)
+- `GET  /v1/jobs/{job_id}/musicxml`
+- `GET  /v1/jobs/{job_id}/visual-diff`
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from osap_omr.assembler import StaffOmrResult, assemble_score
+from osap_omr.engines import OmrEngineError, run_engine
+from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
+from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
+from osap_omr.postprocess import audit_musicxml
+from osap_omr.preprocess import prepare_pdf_pages
+from osap_omr.visual_verify import run_visual_verification
+
+
+@dataclass
+class JobState:
+    job_id: str
+    filename: str
+    status: str = "queued"  # queued | running | ready | failed
+    pages_spec: str | None = None
+    bars_per_system: int = 0
+    extract_lyrics: bool = True
+    visual_verify: bool = True
+    pages_total: int = 0
+    pages_done: int = 0
+    created_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    musicxml_path: str | None = None
+    visual_diff_path: str | None = None
+    audit_report_path: str | None = None
+    summary: dict[str, Any] | None = None
+    error: str | None = None
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "filename": self.filename,
+            "status": self.status,
+            "pages_total": self.pages_total,
+            "pages_done": self.pages_done,
+            "created_at": self.created_at,
+            "finished_at": self.finished_at,
+            "has_musicxml": bool(self.musicxml_path and Path(self.musicxml_path).is_file()),
+            "has_visual_diff": bool(self.visual_diff_path and Path(self.visual_diff_path).is_file()),
+            "summary": self.summary,
+            "error": self.error,
+        }
+
+
+class OmrJobManager:
+    """Gestor de cola secuencial en memoria + disco para jobs de conversión OMR."""
+
+    def __init__(self, work_root: Path) -> None:
+        self.work_root = work_root.resolve()
+        self.work_root.mkdir(parents=True, exist_ok=True)
+        self._jobs: dict[str, JobState] = {}
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._worker = threading.Thread(target=self._run_loop, name="osap-omr-worker", daemon=True)
+        self._worker.start()
+
+    def submit(
+        self,
+        pdf_bytes: bytes,
+        filename: str,
+        *,
+        pages_spec: str | None = None,
+        bars_per_system: int = 0,
+        extract_lyrics: bool = True,
+        visual_verify: bool = True,
+    ) -> JobState:
+        job_id = uuid.uuid4().hex[:16]
+        job_dir = self.work_root / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(filename or "score.pdf").name
+        if not safe_name.lower().endswith(".pdf"):
+            safe_name += ".pdf"
+        (job_dir / safe_name).write_bytes(pdf_bytes)
+
+        state = JobState(
+            job_id=job_id,
+            filename=safe_name,
+            pages_spec=pages_spec,
+            bars_per_system=bars_per_system,
+            extract_lyrics=extract_lyrics,
+            visual_verify=visual_verify,
+        )
+        with self._lock:
+            self._jobs[job_id] = state
+        self._queue.put(job_id)
+        return state
+
+    def get(self, job_id: str) -> JobState | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def pending_count(self) -> int:
+        return self._queue.qsize()
+
+    def _run_loop(self) -> None:
+        while True:
+            job_id = self._queue.get()
+            try:
+                self._process_job(job_id)
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    st = self._jobs.get(job_id)
+                    if st is not None:
+                        st.status = "failed"
+                        st.error = str(exc)
+                        st.finished_at = time.time()
+            finally:
+                self._queue.task_done()
+
+    def _process_job(self, job_id: str) -> None:
+        state = self.get(job_id)
+        if state is None:
+            return
+        with self._lock:
+            state.status = "running"
+
+        job_dir = self.work_root / job_id
+        pdf_path = job_dir / state.filename
+        pages_dir = job_dir / "pages"
+        staves_dir = job_dir / "staves"
+        omr_dir = job_dir / "omr"
+
+        prepared = prepare_pdf_pages(pdf_path, pages_dir, pages_spec=state.pages_spec, dpi=300)
+        with self._lock:
+            state.pages_total = len(prepared)
+
+        staff_results: list[StaffOmrResult] = []
+        score_meta: ScoreMetadata | None = None
+
+        for idx, p in enumerate(prepared, start=1):
+            arr = np.asarray(Image.open(p.image_path).convert("L"))
+            staves = detect_staves(arr)
+            systems = group_staves_into_systems(arr, staves)
+            if systems:
+                if score_meta is None and staves:
+                    score_meta = extract_score_metadata(p.image_path, staves[0].y_top)
+                crops = crop_staff_images(p.image_path, systems, staves_dir, p.page_number)
+                for crop in crops:
+                    try:
+                        xml_path = run_engine("homr", crop.crop_path, omr_dir)
+                        staff_results.append(
+                            StaffOmrResult(
+                                page_number=p.page_number,
+                                system_index=crop.system_index,
+                                staff_index=crop.staff_index,
+                                xml_path=xml_path,
+                                crop=crop,
+                            )
+                        )
+                    except OmrEngineError:
+                        continue
+            with self._lock:
+                state.pages_done = idx
+
+        if not staff_results:
+            raise RuntimeError("No se detectaron pentagramas reconocibles en el PDF.")
+
+        assembled_xml = job_dir / f"{pdf_path.stem}_assembled.musicxml"
+        asm = assemble_score(
+            staff_results,
+            assembled_xml,
+            title=pdf_path.stem.replace("_", " ").title(),
+            score_metadata=score_meta,
+            extract_lyrics=state.extract_lyrics,
+            bars_per_system=state.bars_per_system,
+        )
+        report = audit_musicxml(assembled_xml)
+
+        vis_dict: dict[str, Any] | None = None
+        diff_html: Path | None = None
+        if state.visual_verify and asm.measure_refs:
+            diff_html = job_dir / "visual_diff.html"
+            vis = run_visual_verification(assembled_xml, asm.measure_refs, report, diff_html)
+            vis_dict = vis.to_dict()
+
+        summary: dict[str, Any] = {
+            "metadata": asdict(score_meta) if score_meta else {},
+            "parts_count": asm.parts_count,
+            "measures_per_part": asm.measures_per_part,
+            "detected_key_sharps": asm.detected_key_sharps,
+            "detected_time_signatures": asm.detected_time_signatures,
+            "detected_clefs": asm.detected_clefs,
+            "lyrics_attached": asm.lyrics_attached,
+            "rhythm_accuracy_pct": report.rhythm_accuracy_pct,
+            "total_notes": report.total_notes,
+            "issues_count": len(report.issues),
+            "visual_verification": vis_dict,
+        }
+        report_path = job_dir / "audit_report.json"
+        report_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        with self._lock:
+            state.status = "ready"
+            state.musicxml_path = str(assembled_xml)
+            state.visual_diff_path = str(diff_html) if diff_html else None
+            state.audit_report_path = str(report_path)
+            state.summary = summary
+            state.finished_at = time.time()
+
+
+def create_app(work_root: Path | None = None) -> Any:
+    """Crea la aplicación FastAPI del microservicio `osap-omr`."""
+    from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+    from fastapi.responses import FileResponse, HTMLResponse
+
+    root = work_root or Path("output/server_jobs")
+    manager = OmrJobManager(root)
+    app = FastAPI(title="osap-omr", version="0.1.0")
+
+    @app.get("/v1/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "queue_pending": manager.pending_count()}
+
+    @app.post("/v1/jobs", status_code=202)
+    async def create_job(
+        file: UploadFile = File(...),
+        pages: str | None = Form(default=None),
+        bars_per_system: int = Form(default=0),
+        extract_lyrics: bool = Form(default=True),
+        visual_verify: bool = Form(default=True),
+    ) -> dict[str, Any]:
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="Fichero PDF vacío")
+        state = manager.submit(
+            data,
+            file.filename or "score.pdf",
+            pages_spec=pages,
+            bars_per_system=bars_per_system,
+            extract_lyrics=extract_lyrics,
+            visual_verify=visual_verify,
+        )
+        return state.to_public_dict()
+
+    @app.get("/v1/jobs/{job_id}")
+    def get_job(job_id: str) -> dict[str, Any]:
+        state = manager.get(job_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Job no encontrado")
+        return state.to_public_dict()
+
+    @app.get("/v1/jobs/{job_id}/musicxml")
+    def get_musicxml(job_id: str) -> FileResponse:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        return FileResponse(
+            state.musicxml_path,
+            media_type="application/vnd.recordare.musicxml+xml",
+            filename=Path(state.musicxml_path).name,
+        )
+
+    @app.get("/v1/jobs/{job_id}/visual-diff")
+    def get_visual_diff(job_id: str) -> HTMLResponse:
+        state = manager.get(job_id)
+        if state is None or not state.visual_diff_path or not Path(state.visual_diff_path).is_file():
+            raise HTTPException(status_code=404, detail="Comparación óptica no disponible")
+        return HTMLResponse(Path(state.visual_diff_path).read_text(encoding="utf-8"))
+
+    return app

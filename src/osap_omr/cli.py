@@ -60,7 +60,19 @@ def main() -> int:
         help="Procesar incluso páginas donde no se detectaron pentagramas.",
     )
 
+    srv = sub.add_parser("serve", help="Arranca el microservicio HTTP interno de osap-omr.")
+    srv.add_argument("--host", default="127.0.0.1", help="Host de escucha (por defecto 127.0.0.1).")
+    srv.add_argument("--port", type=int, default=8010, help="Puerto HTTP (por defecto 8010).")
+    srv.add_argument("--work-dir", type=Path, default=Path("output/server_jobs"), help="Directorio de trabajo para jobs.")
+
     args = parser.parse_args()
+    if args.cmd == "serve":
+        import uvicorn
+
+        from osap_omr.server import create_app
+
+        uvicorn.run(create_app(work_root=args.work_dir), host=args.host, port=args.port)
+        return 0
     if args.cmd != "convert":
         return 1
 
