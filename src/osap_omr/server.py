@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import numpy as np
 from PIL import Image
@@ -237,11 +237,11 @@ def create_app(work_root: Path | None = None) -> Any:
 
     @app.post("/v1/jobs", status_code=202)
     async def create_job(
-        file: UploadFile = File(...),
-        pages: str | None = Form(default=None),
-        bars_per_system: int = Form(default=0),
-        extract_lyrics: bool = Form(default=True),
-        visual_verify: bool = Form(default=True),
+        file: Annotated[UploadFile, File(...)],
+        pages: Annotated[str | None, Form()] = None,
+        bars_per_system: Annotated[int, Form()] = 0,
+        extract_lyrics: Annotated[bool, Form()] = True,
+        visual_verify: Annotated[bool, Form()] = True,
     ) -> dict[str, Any]:
         data = await file.read()
         if not data:
