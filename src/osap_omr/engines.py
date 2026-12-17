@@ -1,21 +1,55 @@
-"""Capa 2: adaptadores enchufables de motores OMR (`homr` neuronal y `audiveris`)."""
+"""Capa 2: adaptadores enchufables de motores OMR (`homr` in-process en memoria y `audiveris`)."""
 
 from __future__ import annotations
 
 import shutil
 import subprocess
-import sys
 from pathlib import Path
+from typing import Any
 
 
 class OmrEngineError(RuntimeError):
     """Error al ejecutar un motor OMR."""
 
 
+_HOMR_READY: tuple[Any, Any, Any] | None = None
+
+
+def _get_homr_runner() -> tuple[Any, Any, Any]:
+    """Inicializa `homr` una sola vez en memoria (sin subprocesos ni OCR de título redundante)."""
+    global _HOMR_READY
+    if _HOMR_READY is None:
+        import onnxruntime as ort
+        from homr.main import ProcessingConfig, download_weights, process_image
+        from homr.music_xml_generator import XmlGeneratorArguments
+        from homr.onnx_providers import cuda_available, rocm_available
+
+        ort.set_default_logger_severity(3)
+        use_gpu = bool(cuda_available() or rocm_available())
+        download_weights(use_gpu, use_gpu, False)
+        cfg = ProcessingConfig(
+            enable_debug=False,
+            enable_cache=False,
+            write_staff_positions=False,
+            read_staff_positions=False,
+            max_staff_count=-1,
+            transformer_use_gpu=use_gpu,
+            segnet_use_gpu=use_gpu,
+            coreml_encoder=False,
+            detect_title=False,
+        )
+        xargs = XmlGeneratorArguments(
+            large_page=False,
+            metronome=None,
+            tempo=None,
+        )
+        _HOMR_READY = (process_image, cfg, xargs)
+    return _HOMR_READY
+
+
 def run_homr(image_path: Path, out_dir: Path) -> Path:
-    """Ejecuta `homr` (Vision Transformer ONNX) sobre una imagen PNG y devuelve el MusicXML."""
+    """Ejecuta `homr` in-process (modelos ONNX persistentes en memoria) sobre una imagen PNG."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    # homr escribe <stem>.musicxml junto a la imagen de entrada; copiamos o ejecutamos en out_dir
     work_img = (out_dir / image_path.name).resolve()
     expected = work_img.with_suffix(".musicxml")
     if expected.is_file():
@@ -23,24 +57,14 @@ def run_homr(image_path: Path, out_dir: Path) -> Path:
     if work_img != image_path.resolve():
         shutil.copy2(image_path, work_img)
 
-    homr_exe = Path(sys.executable).parent / ("homr.exe" if sys.platform == "win32" else "homr")
-    cmd = [str(homr_exe), str(work_img)] if homr_exe.exists() else [sys.executable, "-m", "homr", str(work_img)]
-    proc = subprocess.run(
-        cmd,
-        cwd=out_dir.resolve(),
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout).strip()
-        raise OmrEngineError(f"homr falló (rc={proc.returncode}): {msg[-600:]}")
-    expected = work_img.with_suffix(".musicxml")
+    process_image, cfg, xargs = _get_homr_runner()
+    try:
+        process_image(str(work_img), cfg, xargs)
+    except Exception as exc:  # noqa: BLE001
+        raise OmrEngineError(f"homr falló: {exc}") from exc
+
     if expected.is_file():
         return expected
-    # Fallback: buscar cualquier .musicxml/.xml generado recientemente en out_dir
     candidates = sorted(out_dir.glob(f"{work_img.stem}*.musicxml")) + sorted(
         out_dir.glob(f"{work_img.stem}*.xml")
     )

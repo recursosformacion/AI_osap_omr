@@ -255,6 +255,23 @@ def _consensus_time_signature(staff_measures: list[list[stream.Measure]]) -> met
     return meter.TimeSignature(winner)
 
 
+def _consensus_system_key_sharps(staff_measures: list[list[stream.Measure]]) -> tuple[int, int, int] | None:
+    """Devuelve `(sharps_ganador, votos_ganador, total_pentagramas)` de un sistema."""
+    votes: Counter[int] = Counter()
+    total = 0
+    for ms in staff_measures:
+        if not ms:
+            continue
+        for ks in ms[0].getElementsByClass(key.KeySignature):
+            votes[int(ks.sharps)] += 1
+            total += 1
+            break
+    if not votes:
+        return None
+    winner, count = votes.most_common(1)[0]
+    return winner, count, total
+
+
 def _consensus_key_sharps(all_system_measures: list[list[list[stream.Measure]]]) -> int:
     """Devuelve la armadura (número de sostenidos/bemoles) por consenso global entre todos los pentagramas."""
     votes: Counter[int] = Counter()
@@ -356,10 +373,16 @@ def assemble_score(
         system_payloads.append((sys_items, slots, raw_measures))
 
     if key_override:
-        global_sharps = int(key.Key(key_override).sharps)
+        initial_sharps = int(key.Key(key_override).sharps)
     else:
-        global_sharps = _consensus_key_sharps([rm for _, _, rm in system_payloads])
-    global_ks = key.KeySignature(global_sharps)
+        first_sys_ks = _consensus_system_key_sharps(system_payloads[0][2]) if system_payloads else None
+        initial_sharps = (
+            first_sys_ks[0]
+            if first_sys_ks is not None
+            else _consensus_key_sharps([rm for _, _, rm in system_payloads])
+        )
+    current_sharps = initial_sharps
+    current_ks = key.KeySignature(current_sharps)
 
     slot_clefs = _consensus_slot_clefs([(slots, rm) for _, slots, rm in system_payloads], max_staves)
 
@@ -407,6 +430,18 @@ def assemble_score(
                     seen_ts.append(sys_ts.ratioString)
             last_ts = sys_ts
         bar_ql = float(last_ts.barDuration.quarterLength)
+
+        # Cambio de armadura por sistema (para suites multimovimiento) si hay consenso sólido (>= 50% y >= 2 votos)
+        ks_changed = False
+        if not key_override and sys_idx > 0:
+            sys_ks = _consensus_system_key_sharps(raw_measures)
+            if sys_ks is not None:
+                cand_sharps, cand_votes, cand_total = sys_ks
+                min_votes = 2 if cand_total >= 2 else 1
+                if cand_sharps != current_sharps and cand_votes >= min_votes and cand_votes * 2 >= cand_total:
+                    current_sharps = cand_sharps
+                    current_ks = key.KeySignature(current_sharps)
+                    ks_changed = True
 
         # Detectar anacrusa inicial (pickup measure): si el compás 0 es parcial (<85% del compás),
         # se numera como 0 (estándar MusicXML) para que la numeración de compases coincida con el original.
@@ -459,10 +494,13 @@ def assemble_score(
                         if sys_idx == 0:
                             c_sign, c_line, c_oct = slot_clefs[slot]
                             m_copy.insert(0, _build_clef(c_sign, c_line, c_oct))
-                            m_copy.insert(0, deepcopy(global_ks))
+                            m_copy.insert(0, deepcopy(current_ks))
                             m_copy.insert(0, deepcopy(last_ts))
-                        elif ts_changed:
-                            m_copy.insert(0, deepcopy(last_ts))
+                        else:
+                            if ks_changed:
+                                m_copy.insert(0, deepcopy(current_ks))
+                            if ts_changed:
+                                m_copy.insert(0, deepcopy(last_ts))
                     sys_built_measures.append(m_copy)
                 else:
                     rest_ql = pickup_ql if (is_pickup_start and m_offset == 0) else bar_ql
@@ -474,7 +512,9 @@ def assemble_score(
                     if sys_idx == 0 and m_offset == 0:
                         c_sign, c_line, c_oct = slot_clefs[slot]
                         rest_m.insert(0, _build_clef(c_sign, c_line, c_oct))
-                        rest_m.insert(0, deepcopy(global_ks))
+                        rest_m.insert(0, deepcopy(current_ks))
+                    elif ks_changed and m_offset == 0:
+                        rest_m.insert(0, deepcopy(current_ks))
                     sys_built_measures.append(rest_m)
 
             # Inyectar letra OCR compás a compás en partes vocales que tengan recorte de página
@@ -556,7 +596,7 @@ def assemble_score(
         out_xml=out_xml,
         parts_count=len(parts),
         measures_per_part=current_measure_no - 1,
-        detected_key_sharps=global_sharps,
+        detected_key_sharps=initial_sharps,
         detected_time_signatures=seen_ts or [last_ts.ratioString],
         detected_clefs=clefs_readable,
         lyrics_attached=lyrics_attached,
