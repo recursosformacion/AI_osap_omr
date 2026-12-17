@@ -1,0 +1,442 @@
+"""Comparación óptica compás a compás 100 % portable (`verovio` + `pymupdf`) e informe HTML."""
+
+from __future__ import annotations
+
+import base64
+import html
+import io
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import resvg_py
+from music21 import clef, converter, key, meter, stream
+from music21.musicxml.m21ToXml import GeneralObjectExporter
+from PIL import Image, ImageFilter
+
+from osap_omr.assembler import MeasureVisualRef
+from osap_omr.postprocess import AuditReport
+
+
+@dataclass
+class MeasureVisualResult:
+    part_index: int
+    part_name: str
+    measure_number: int
+    optical_score: float  # 0..100
+    x_profile_corr: float
+    sim_2d: float
+    ink_similarity: float
+    suspicious: bool
+    audit_issues: list[str]
+    orig_b64: str = ""
+    rendered_b64: str = ""
+
+
+@dataclass
+class VisualVerifySummary:
+    html_path: Path
+    checked_measures: int
+    suspicious_measures: int
+    mean_optical_score: float
+    results: list[MeasureVisualResult]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "html_path": str(self.html_path),
+            "checked_measures": self.checked_measures,
+            "suspicious_measures": self.suspicious_measures,
+            "mean_optical_score": self.mean_optical_score,
+            "worst_measures": [
+                {
+                    k: v
+                    for k, v in asdict(r).items()
+                    if k not in ("orig_b64", "rendered_b64")
+                }
+                for r in sorted(self.results, key=lambda x: x.optical_score)[:15]
+            ],
+        }
+
+
+def _img_to_b64_png(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _strip_staff_lines(gray: np.ndarray) -> np.ndarray:
+    """Devuelve imagen binaria (0..1) con las 5 líneas horizontales del pentagrama eliminadas."""
+    ink = (gray < 185).astype(np.float32)
+    row_cov = ink.mean(axis=1)
+    # Filas con cobertura > 55 % son líneas de pentagrama
+    staff_rows = row_cov > 0.55
+    cleaned = ink.copy()
+    cleaned[staff_rows, :] = 0.0
+    return cleaned
+
+
+def _extract_symbol_mask(img: Image.Image, *, drop_left_fraction: float = 0.0) -> np.ndarray:
+    """Extrae la máscara binaria de símbolos musicales (sin líneas de pentagrama), recortada a su caja de tinta."""
+    gray = np.asarray(img.convert("L"))
+    # Primero recortar márgenes blancos externos (clave para que drop_left_fraction sea sobre el pentagrama real)
+    any_ink = gray < 210
+    all_cols = np.where(any_ink.any(axis=0))[0]
+    if len(all_cols) > 10:
+        gray = gray[:, int(all_cols[0]) : int(all_cols[-1]) + 1]
+    _h, w = gray.shape
+    x0 = int(w * drop_left_fraction)
+    sub = gray[:, x0:]
+    # Quitar las 5 líneas horizontales del pentagrama antes de calcular la caja de tinta de notas/silencios
+    sym = _strip_staff_lines(sub)
+    # Quitar barras de compás verticales en los bordes extremos (3 px)
+    if sym.shape[1] > 12:
+        sym[:, :3] = 0.0
+        sym[:, -3:] = 0.0
+
+    rows = np.where(sym.sum(axis=1) > 1.5)[0]
+    cols = np.where(sym.sum(axis=0) > 1.5)[0]
+    if len(rows) == 0 or len(cols) == 0:
+        return np.zeros((64, 160), dtype=np.float32)
+
+    y0 = max(0, int(rows[0]) - 4)
+    y1 = min(sym.shape[0], int(rows[-1]) + 5)
+    c0 = max(0, int(cols[0]) - 4)
+    c1 = min(sym.shape[1], int(cols[-1]) + 5)
+    cropped = sym[y0:y1, c0:c1]
+    pil = Image.fromarray((cropped * 255).astype(np.uint8)).resize((160, 64), Image.Resampling.BILINEAR)
+    return np.asarray(pil, dtype=np.float32) / 255.0
+
+
+def _pearson(a: np.ndarray, b: np.ndarray) -> float:
+    a_flat = a.astype(np.float64).ravel()
+    b_flat = b.astype(np.float64).ravel()
+    a_std = float(np.std(a_flat))
+    b_std = float(np.std(b_flat))
+    if a_std < 1e-8 or b_std < 1e-8:
+        if a_std < 1e-8 and b_std < 1e-8:
+            return 1.0
+        return 0.0
+    corr = float(np.corrcoef(a_flat, b_flat)[0, 1])
+    return 0.0 if np.isnan(corr) else corr
+
+
+def _max_shifted_pearson(a: np.ndarray, b: np.ndarray, max_shift: int = 14) -> float:
+    """Correlación de Pearson máxima permitiendo un pequeño desplazamiento horizontal (±max_shift)."""
+    best = _pearson(a, b)
+    n = len(a)
+    for shift in range(-max_shift, max_shift + 1, 2):
+        if shift == 0:
+            continue
+        if shift > 0:
+            val = _pearson(a[shift:], b[: n - shift])
+        else:
+            val = _pearson(a[: n + shift], b[-shift:])
+        best = max(best, val)
+    return best
+
+
+def compare_measure_images(orig_img: Image.Image, ren_img: Image.Image) -> tuple[float, float, float, float]:
+    """Calcula `(optical_score, x_corr, sim_2d, ink_sim)` entre el compás original y el renderizado."""
+    orig_bin = _extract_symbol_mask(orig_img, drop_left_fraction=0.0)
+    # En el compás aislado de Verovio (ya recortado a su ancho real), el ~30 % izquierdo es clave + armadura + compás
+    ren_bin = _extract_symbol_mask(ren_img, drop_left_fraction=0.30)
+
+    orig_blur = np.asarray(
+        Image.fromarray((orig_bin * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=3.0)),
+        dtype=np.float32,
+    )
+    ren_blur = np.asarray(
+        Image.fromarray((ren_bin * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=3.0)),
+        dtype=np.float32,
+    )
+
+    x_corr = _max_shifted_pearson(orig_blur.mean(axis=0), ren_blur.mean(axis=0), max_shift=14)
+    sim_2d = _pearson(orig_blur, ren_blur)
+
+    ink_o = float(orig_bin.mean())
+    ink_r = float(ren_bin.mean())
+    ink_sim = 1.0 - abs(ink_o - ink_r) / max(ink_o, ink_r, 1e-4)
+    ink_sim = max(0.0, min(1.0, ink_sim))
+
+    score = 100.0 * (0.45 * max(0.0, x_corr) + 0.30 * max(0.0, sim_2d) + 0.25 * ink_sim)
+    return round(score, 1), round(x_corr, 3), round(sim_2d, 3), round(ink_sim, 3)
+
+
+def _render_single_measure_verovio(
+    tk: Any,
+    m: stream.Measure,
+    active_clef: clef.Clef,
+    active_ks: key.KeySignature,
+    active_ts: meter.TimeSignature,
+    *,
+    strip_lyrics: bool = False,
+) -> Image.Image:
+    """Renderiza un único compás `music21` a imagen PNG usando Verovio + PyMuPDF."""
+    mini_score = stream.Score()
+    mini_part = stream.Part(id="P1")
+    m_copy = deepcopy(m)
+    m_copy.number = 1
+
+    # Eliminar atributos previos para insertar los vigentes limpios
+    for cls in (clef.Clef, key.KeySignature, meter.TimeSignature):
+        for el in list(m_copy.getElementsByClass(cls)):
+            m_copy.remove(el)
+    if strip_lyrics:
+        for n in m_copy.recurse().notes:
+            n.lyrics = []
+
+    m_copy.insert(0, deepcopy(active_clef))
+    m_copy.insert(0, deepcopy(active_ks))
+    m_copy.insert(0, deepcopy(active_ts))
+    mini_part.append(m_copy)
+    mini_score.append(mini_part)
+
+    xml_bytes = GeneralObjectExporter(mini_score).parse()
+    xml_str = xml_bytes.decode("utf-8", errors="replace")
+
+    tk.loadData(xml_str)
+    svg = tk.renderToSVG(1)
+    png_bytes = resvg_py.svg_to_bytes(svg_string=svg)
+    rgba = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+    # Recortar márgenes blancos sobrantes para que la tarjeta HTML quede alineada con el original
+    arr = np.asarray(rgb.convert("L"))
+    ink = arr < 235
+    rs = np.where(ink.any(axis=1))[0]
+    cs = np.where(ink.any(axis=0))[0]
+    if len(rs) > 0 and len(cs) > 0:
+        return rgb.crop(
+            (
+                max(0, int(cs[0]) - 8),
+                max(0, int(rs[0]) - 8),
+                min(rgb.width, int(cs[-1]) + 9),
+                min(rgb.height, int(rs[-1]) + 9),
+            )
+        )
+    return rgb
+
+
+def _write_visual_diff_html(
+    html_path: Path,
+    results: list[MeasureVisualResult],
+    *,
+    title: str,
+    threshold: float,
+) -> None:
+    parts = sorted({r.part_name for r in results})
+    suspicious_count = sum(1 for r in results if r.suspicious)
+    mean_score = round(sum(r.optical_score for r in results) / len(results), 1) if results else 0.0
+
+    cards_html: list[str] = []
+    for idx, r in enumerate(results):
+        badge_cls = "bad" if r.optical_score < threshold else ("warn" if r.optical_score < 75 else "ok")
+        issues_html = "".join(
+            f'<span class="issue">{html.escape(iss)}</span>' for iss in r.audit_issues
+        )
+        cards_html.append(
+            f"""<article class="card" data-suspicious="{str(r.suspicious).lower()}" data-part="{html.escape(r.part_name)}" data-score="{r.optical_score}" data-order="{idx}">
+  <header>
+    <strong>{html.escape(r.part_name)} · Compás {r.measure_number}</strong>
+    <span class="badge {badge_cls}">Similitud óptica: {r.optical_score:.1f}%</span>
+    <span class="meta">x={r.x_profile_corr:.2f} · 2d={r.sim_2d:.2f} · tinta={r.ink_similarity:.2f}</span>
+    {issues_html}
+  </header>
+  <div class="row"><label>Original (PDF)</label><img src="data:image/png;base64,{r.orig_b64}" alt="Original"></div>
+  <div class="row"><label>Generado (Verovio)</label><img src="data:image/png;base64,{r.rendered_b64}" alt="Generado"></div>
+</article>"""
+        )
+
+    part_options = '<option value="ALL">Todas las partes</option>' + "".join(
+        f'<option value="{html.escape(p)}">{html.escape(p)}</option>' for p in parts
+    )
+
+    page = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Comparación óptica — {html.escape(title)}</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, sans-serif; margin: 20px; background: #f6f7f9; color: #1f2937; }}
+  h1 {{ margin: 0 0 8px; font-size: 1.4rem; }}
+  .stats {{ display: flex; gap: 16px; margin-bottom: 14px; font-size: 0.95rem; }}
+  .controls {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px; padding: 10px 14px; background: #fff; border-radius: 8px; border: 1px solid #e5e7eb; }}
+  select, button {{ padding: 6px 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; }}
+  button.active {{ background: #1d4ed8; color: #fff; border-color: #1d4ed8; }}
+  .grid {{ display: flex; flex-direction: column; gap: 14px; }}
+  .card {{ background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; }}
+  .card header {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }}
+  .badge {{ padding: 2px 8px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; }}
+  .badge.ok {{ background: #dcfce7; color: #166534; }}
+  .badge.warn {{ background: #fef3c7; color: #92400e; }}
+  .badge.bad {{ background: #fee2e2; color: #991b1b; }}
+  .issue {{ background: #fee2e2; color: #991b1b; padding: 2px 8px; border-radius: 6px; font-size: 0.8rem; }}
+  .meta {{ color: #6b7280; font-size: 0.82rem; }}
+  .row {{ margin-bottom: 6px; }}
+  .row label {{ display: block; font-size: 0.78rem; color: #6b7280; margin-bottom: 2px; }}
+  .row img {{ max-width: 100%; height: auto; max-height: 150px; border: 1px solid #e5e7eb; background: #fff; }}
+</style>
+</head>
+<body>
+  <h1>Comparación óptica compás a compás — {html.escape(title)}</h1>
+  <div class="stats">
+    <span><strong>Compases verificados:</strong> {len(results)}</span>
+    <span><strong>Sospechosos:</strong> {suspicious_count}</span>
+    <span><strong>Similitud media:</strong> {mean_score:.1f}%</span>
+  </div>
+  <div class="controls">
+    <button id="btnSusp" class="active" onclick="setFilter(true)">Solo sospechosos ({suspicious_count})</button>
+    <button id="btnAll" onclick="setFilter(false)">Todos ({len(results)})</button>
+    <select id="partSel" onchange="apply()">{part_options}</select>
+    <select id="sortSel" onchange="apply()">
+      <option value="score">Ordenar: mayor discrepancia primero</option>
+      <option value="order">Ordenar: orden de partitura</option>
+    </select>
+  </div>
+  <section class="grid" id="grid">
+    {"".join(cards_html)}
+  </section>
+<script>
+let onlySusp = {str(suspicious_count > 0).lower()};
+function setFilter(v) {{
+  onlySusp = v;
+  document.getElementById('btnSusp').classList.toggle('active', v);
+  document.getElementById('btnAll').classList.toggle('active', !v);
+  apply();
+}}
+function apply() {{
+  const part = document.getElementById('partSel').value;
+  const sortBy = document.getElementById('sortSel').value;
+  const grid = document.getElementById('grid');
+  const cards = Array.from(grid.querySelectorAll('.card'));
+  cards.sort((a, b) => sortBy === 'score'
+    ? parseFloat(a.dataset.score) - parseFloat(b.dataset.score)
+    : parseInt(a.dataset.order) - parseInt(b.dataset.order));
+  cards.forEach(c => {{
+    const okSusp = !onlySusp || c.dataset.suspicious === 'true';
+    const okPart = part === 'ALL' || c.dataset.part === part;
+    c.style.display = (okSusp && okPart) ? '' : 'none';
+    grid.appendChild(c);
+  }});
+}}
+setFilter(onlySusp);
+</script>
+</body>
+</html>"""
+    html_path.parent.mkdir(parents=True, exist_ok=True)
+    html_path.write_text(page, encoding="utf-8")
+
+
+def run_visual_verification(
+    xml_path: Path,
+    measure_refs: list[MeasureVisualRef],
+    audit_report: AuditReport,
+    out_html: Path,
+    *,
+    suspicious_threshold: float = 42.0,
+) -> VisualVerifySummary:
+    """Compara ópticamente cada compás del PDF original contra su renderizado Verovio."""
+    import verovio
+
+    verovio.enableLog(verovio.LOG_OFF)
+    tk = verovio.toolkit()
+    tk.setOptions(
+        {
+            "adjustPageHeight": True,
+            "pageWidth": 900,
+            "pageMarginTop": 10,
+            "pageMarginBottom": 10,
+            "pageMarginLeft": 10,
+            "pageMarginRight": 10,
+            "scale": 45,
+            "footer": "none",
+            "header": "none",
+        }
+    )
+
+    score = converter.parse(str(xml_path))
+    parts = list(score.parts) if hasattr(score, "parts") else [score]
+
+    # Indexar compases y estado activo (clave, armadura, compás) por (part_idx, measure_number)
+    measure_lookup: dict[tuple[int, int], tuple[stream.Measure, clef.Clef, key.KeySignature, meter.TimeSignature]] = {}
+    for p_idx, part in enumerate(parts, start=1):
+        cur_clef: clef.Clef = clef.TrebleClef()
+        cur_ks: key.KeySignature = key.KeySignature(0)
+        cur_ts: meter.TimeSignature = meter.TimeSignature("4/4")
+        for m in part.getElementsByClass(stream.Measure):
+            for c in m.getElementsByClass(clef.Clef):
+                cur_clef = c
+            for ks in m.getElementsByClass(key.KeySignature):
+                cur_ks = ks
+            for ts in m.getElementsByClass(meter.TimeSignature):
+                cur_ts = ts
+            measure_lookup[(p_idx, int(m.number))] = (m, cur_clef, cur_ks, cur_ts)
+
+    # Indexar incidencias de auditoría por (part_idx, measure_number)
+    issues_map: dict[tuple[int, int], list[str]] = {}
+    for iss in audit_report.issues:
+        issues_map.setdefault((iss.part_index, iss.measure_number), []).append(f"{iss.kind}: {iss.detail}")
+
+    page_cache: dict[Path, Image.Image] = {}
+    results: list[MeasureVisualResult] = []
+
+    for ref in measure_refs:
+        entry = measure_lookup.get((ref.part_index, ref.measure_number))
+        if entry is None or not ref.page_image_path.is_file():
+            continue
+        m_obj, cur_clef, cur_ks, cur_ts = entry
+
+        if ref.page_image_path not in page_cache:
+            page_cache[ref.page_image_path] = Image.open(ref.page_image_path).convert("RGB")
+        page_img = page_cache[ref.page_image_path]
+        pw, ph = page_img.size
+
+        pad_y = round(ref.line_spacing * 1.4)
+        y0 = max(0, ref.y_top - pad_y)
+        y1 = min(ph, ref.y_bottom + pad_y)
+        x0 = max(0, ref.x0 - 4)
+        x1 = min(pw, ref.x1 + 4)
+        if (x1 - x0) < 16 or (y1 - y0) < 16:
+            continue
+        orig_crop = page_img.crop((x0, y0, x1, y1))
+
+        # Renderizar para comparación (sin letra para comparar solo música) y para vista HTML (con letra)
+        ren_music = _render_single_measure_verovio(tk, m_obj, cur_clef, cur_ks, cur_ts, strip_lyrics=True)
+        ren_display = _render_single_measure_verovio(tk, m_obj, cur_clef, cur_ks, cur_ts, strip_lyrics=False)
+
+        opt_score, x_corr, sim_2d, ink_sim = compare_measure_images(orig_crop, ren_music)
+        m_issues = issues_map.get((ref.part_index, ref.measure_number), [])
+        is_suspicious = (opt_score < suspicious_threshold) or bool(m_issues)
+
+        # Para la vista HTML, mostrar algo más de margen inferior en voces para ver también la letra original
+        disp_y1 = min(ph, ref.y_bottom + round(ref.line_spacing * 4.2))
+        orig_disp = page_img.crop((x0, y0, x1, disp_y1))
+
+        results.append(
+            MeasureVisualResult(
+                part_index=ref.part_index,
+                part_name=ref.part_name,
+                measure_number=ref.measure_number,
+                optical_score=opt_score,
+                x_profile_corr=x_corr,
+                sim_2d=sim_2d,
+                ink_similarity=ink_sim,
+                suspicious=is_suspicious,
+                audit_issues=m_issues,
+                orig_b64=_img_to_b64_png(orig_disp),
+                rendered_b64=_img_to_b64_png(ren_display),
+            )
+        )
+
+    _write_visual_diff_html(out_html, results, title=xml_path.stem, threshold=suspicious_threshold)
+    susp_count = sum(1 for r in results if r.suspicious)
+    mean_score = round(sum(r.optical_score for r in results) / len(results), 1) if results else 0.0
+    return VisualVerifySummary(
+        html_path=out_html,
+        checked_measures=len(results),
+        suspicious_measures=susp_count,
+        mean_optical_score=mean_score,
+        results=results,
+    )

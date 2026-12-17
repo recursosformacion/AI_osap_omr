@@ -54,6 +54,8 @@ class StaffCrop:
     staff_x_right: int
     line_spacing: float
     page_image_path: Path | None = None
+    page_y_top: int = 0
+    page_y_bottom: int = 0
     lyric_y0: int = 0
     lyric_y1: int = 0
     lyric_x0: int = 0
@@ -288,6 +290,8 @@ def crop_staff_images(
                     staff_x_right=st.x_right - x0 + border,
                     line_spacing=st.line_spacing,
                     page_image_path=page_image_path,
+                    page_y_top=st.y_top,
+                    page_y_bottom=st.y_bottom,
                     lyric_y0=lyric_y0,
                     lyric_y1=lyric_y1,
                     lyric_x0=st.x_left,

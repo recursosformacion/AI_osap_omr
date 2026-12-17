@@ -147,3 +147,24 @@ def test_fit_bounds_to_measures_merges_narrowest_segment() -> None:
     assert fitted[0] == 141
     assert fitted[-1] == 2214
 
+
+def test_compare_measure_images_distinguishes_same_vs_different() -> None:
+    from PIL import Image, ImageDraw
+
+    from osap_omr.visual_verify import compare_measure_images
+
+    img_a = Image.new("RGB", (300, 100), (255, 255, 255))
+    draw_a = ImageDraw.Draw(img_a)
+    for x in (80, 140, 200, 260):
+        draw_a.ellipse((x - 8, 42, x + 8, 56), fill=(0, 0, 0))
+
+    img_b = Image.new("RGB", (300, 100), (255, 255, 255))
+    draw_b = ImageDraw.Draw(img_b)
+    # Solo 1 punto en un sitio distinto -> debe puntuar claramente peor
+    draw_b.ellipse((250, 20, 266, 34), fill=(0, 0, 0))
+
+    score_same, _, _, _ = compare_measure_images(img_a, img_a)
+    score_diff, _, _, _ = compare_measure_images(img_a, img_b)
+    assert score_same > score_diff
+
+

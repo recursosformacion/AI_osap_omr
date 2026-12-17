@@ -15,10 +15,11 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from music21 import clef, converter, key, meter, note, stream
+from music21 import clef, converter, key, layout, meter, note, stream
 
 from osap_omr.layout import StaffCrop
-from osap_omr.lyrics import attach_lyrics_by_measure, extract_lyrics_by_measure
+from osap_omr.lyrics import _fit_bounds_to_measures, attach_lyrics_by_measure, extract_lyrics_by_measure
+from osap_omr.metadata_ocr import ScoreMetadata
 
 
 @dataclass
@@ -31,6 +32,19 @@ class StaffOmrResult:
 
 
 @dataclass
+class MeasureVisualRef:
+    part_index: int  # 1-based
+    part_name: str
+    measure_number: int
+    page_image_path: Path
+    x0: int
+    x1: int
+    y_top: int
+    y_bottom: int
+    line_spacing: float
+
+
+@dataclass
 class AssemblySummary:
     out_xml: Path
     parts_count: int
@@ -39,6 +53,7 @@ class AssemblySummary:
     detected_time_signatures: list[str] = field(default_factory=list)
     detected_clefs: dict[str, str] = field(default_factory=dict)
     lyrics_attached: int = 0
+    measure_refs: list[MeasureVisualRef] = field(default_factory=list)
 
 
 def _extract_measures_from_xml(xml_path: Path) -> list[stream.Measure]:
@@ -184,8 +199,10 @@ def assemble_score(
     out_xml: Path,
     *,
     title: str | None = None,
+    score_metadata: ScoreMetadata | None = None,
     key_override: str | None = None,
     extract_lyrics: bool = True,
+    bars_per_system: int = 4,
 ) -> AssemblySummary:
     """Ensambla todos los pentagramas procesados en un único MusicXML alineado con consenso Fase 2."""
     grouped: dict[tuple[int, int], list[StaffOmrResult]] = {}
@@ -217,10 +234,17 @@ def assemble_score(
     slot_clefs = _consensus_slot_clefs([(slots, rm) for _, slots, rm in system_payloads], max_staves)
 
     score = stream.Score()
-    if title:
-        from music21 import metadata
+    from music21 import metadata
 
-        score.metadata = metadata.Metadata(title=title)
+    md = metadata.Metadata()
+    eff_title = (score_metadata.title if score_metadata and score_metadata.title else None) or title
+    if eff_title:
+        md.title = eff_title
+    if score_metadata and score_metadata.composer:
+        md.composer = score_metadata.composer
+    if score_metadata and score_metadata.subtitle:
+        md.movementName = score_metadata.subtitle
+    score.metadata = md
 
     parts: list[stream.Part] = []
     for slot in range(max_staves):
@@ -232,6 +256,8 @@ def assemble_score(
     last_ts: meter.TimeSignature = meter.TimeSignature("4/4")
     seen_ts: list[str] = []
     lyrics_attached = 0
+    measure_refs: list[MeasureVisualRef] = []
+    bars_since_break = 0
 
     for sys_idx, (sys_items, slots, raw_measures) in enumerate(system_payloads):
         n_measures = _dominant_measure_count(raw_measures)
@@ -318,6 +344,50 @@ def assemble_score(
             for m_built in sys_built_measures:
                 parts[slot].append(m_built)
 
+            # Registrar coordenadas visuales exactas de cada compás real para comparación óptica
+            if (
+                entry is not None
+                and entry[0].crop is not None
+                and entry[0].crop.page_image_path is not None
+                and len(entry[0].crop.measure_bounds_x) >= 2
+            ):
+                crop = entry[0].crop
+                bounds = _fit_bounds_to_measures(crop.measure_bounds_x, n_measures)
+                part_name = _part_label(slot, max_staves)
+                for m_offset, m_built in enumerate(sys_built_measures):
+                    if m_offset + 1 < len(bounds):
+                        measure_refs.append(
+                            MeasureVisualRef(
+                                part_index=slot + 1,
+                                part_name=part_name,
+                                measure_number=int(m_built.number),
+                                page_image_path=crop.page_image_path,
+                                x0=bounds[m_offset],
+                                x1=bounds[m_offset + 1],
+                                y_top=crop.page_y_top,
+                                y_bottom=crop.page_y_bottom,
+                                line_spacing=crop.line_spacing,
+                            )
+                        )
+
+        # Insertar saltos de sistema (<print new-system="yes"/>) en P1:
+        # - bars_per_system == 0: respeta exactamente los saltos de sistema del PDF original.
+        # - bars_per_system > 0: fuerza saltos limpios cada N compases (ej. 4 compases por línea).
+        p0_measures = list(parts[0].getElementsByClass(stream.Measure))
+        sys_start_idx = len(p0_measures) - n_measures
+        if bars_per_system == 0:
+            if sys_idx > 0 and 0 <= sys_start_idx < len(p0_measures):
+                p0_measures[sys_start_idx].insert(0, layout.SystemLayout(isNew=True))
+        elif bars_per_system > 0:
+            for idx_in_p0 in range(sys_start_idx, len(p0_measures)):
+                m_obj = p0_measures[idx_in_p0]
+                if m_obj.number == 0:
+                    continue  # no contar la anacrusa en el ancho de sistema
+                if bars_since_break >= bars_per_system:
+                    m_obj.insert(0, layout.SystemLayout(isNew=True))
+                    bars_since_break = 0
+                bars_since_break += 1
+
         current_measure_no += n_measures
 
     for p in parts:
@@ -338,4 +408,5 @@ def assemble_score(
         detected_time_signatures=seen_ts or [last_ts.ratioString],
         detected_clefs=clefs_readable,
         lyrics_attached=lyrics_attached,
+        measure_refs=measure_refs,
     )

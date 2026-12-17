@@ -13,8 +13,10 @@ from PIL import Image
 from osap_omr.assembler import StaffOmrResult, assemble_score
 from osap_omr.engines import OmrEngineError, run_engine
 from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
+from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
+from osap_omr.visual_verify import run_visual_verification
 
 
 def main() -> int:
@@ -35,6 +37,17 @@ def main() -> int:
         "--no-lyrics",
         action="store_true",
         help="Desactiva la extracción OCR de letra coral bajo pentagramas vocales.",
+    )
+    conv.add_argument(
+        "--bars-per-system",
+        type=int,
+        default=4,
+        help="Compases por sistema (<print new-system='yes'/>). 0 = respetar sistemas originales del PDF.",
+    )
+    conv.add_argument(
+        "--no-visual-verify",
+        action="store_true",
+        help="Desactiva la comparación óptica compás a compás con Verovio (visual_diff.html).",
     )
     conv.add_argument(
         "--whole-page",
@@ -82,9 +95,10 @@ def main() -> int:
         report_path.write_text(json.dumps({"pdf": str(args.pdf), "pages": summary}, indent=2, ensure_ascii=False), encoding="utf-8")
         return 0
 
-    # Modo segmentado por sistemas y pentagramas (Fase 1)
+    # Modo segmentado por sistemas y pentagramas (Fases 1-3)
     staff_results: list[StaffOmrResult] = []
     layout_summary: list[dict[str, object]] = []
+    score_meta: ScoreMetadata | None = None
 
     for p in prepared:
         arr = np.asarray(Image.open(p.image_path).convert("L"))
@@ -94,6 +108,15 @@ def main() -> int:
             print(f"  [pág {p.page_number}] omitida (sin pentagramas detectados)")
             layout_summary.append({"page": p.page_number, "skipped": True})
             continue
+
+        if score_meta is None and staves:
+            score_meta = extract_score_metadata(p.image_path, staves[0].y_top)
+            if score_meta.title or score_meta.composer:
+                print(
+                    f"  [metadatos OCR] título={score_meta.title!r} | compositor={score_meta.composer!r} "
+                    f"| subtítulo={score_meta.subtitle!r}",
+                    flush=True,
+                )
 
         sys_sizes = [len(s.staves) for s in systems]
         print(f"  [pág {p.page_number}] {len(staves)} pentagramas en {len(systems)} sistemas {sys_sizes}")
@@ -129,10 +152,24 @@ def main() -> int:
         staff_results,
         assembled_xml,
         title=args.pdf.stem.replace("_", " ").title(),
+        score_metadata=score_meta,
         key_override=args.key,
         extract_lyrics=not args.no_lyrics,
+        bars_per_system=args.bars_per_system,
     )
     report = audit_musicxml(assembled_xml)
+
+    visual_summary_dict: dict[str, object] | None = None
+    if not args.no_visual_verify and asm.measure_refs:
+        diff_html = args.out / "visual_diff.html"
+        vis = run_visual_verification(assembled_xml, asm.measure_refs, report, diff_html)
+        visual_summary_dict = vis.to_dict()
+        print(
+            f"  verificación óptica (Verovio): {vis.checked_measures} compases | "
+            f"similitud_media={vis.mean_optical_score}% | sospechosos={vis.suspicious_measures} -> {diff_html}",
+            flush=True,
+        )
+
     total_s = round(time.perf_counter() - t0, 1)
     print(
         f"\nENSAMBLADO en {total_s}s -> {assembled_xml}\n"
@@ -150,6 +187,12 @@ def main() -> int:
                 "engine": args.engine,
                 "mode": "segmented",
                 "total_elapsed_s": total_s,
+                "metadata": {
+                    "title": score_meta.title if score_meta else None,
+                    "subtitle": score_meta.subtitle if score_meta else None,
+                    "composer": score_meta.composer if score_meta else None,
+                    "tempo": score_meta.tempo if score_meta else None,
+                },
                 "layout": layout_summary,
                 "assembly": {
                     "parts_count": asm.parts_count,
@@ -158,9 +201,11 @@ def main() -> int:
                     "detected_time_signatures": asm.detected_time_signatures,
                     "detected_clefs": asm.detected_clefs,
                     "lyrics_attached": asm.lyrics_attached,
+                    "bars_per_system": args.bars_per_system,
                 },
                 "assembled_xml": str(assembled_xml),
                 "report": report.to_dict(),
+                "visual_verification": visual_summary_dict,
             },
             indent=2,
             ensure_ascii=False,
