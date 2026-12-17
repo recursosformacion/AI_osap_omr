@@ -1,9 +1,13 @@
-"""Pruebas unitarias de osap-omr (preprocesado y auditoría musical)."""
+"""Pruebas unitarias de osap-omr (preprocesado, letras, consenso de ensamblado y auditoría)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from music21 import converter, meter, note, stream, tie
+
+from osap_omr.assembler import StaffOmrResult, assemble_score
+from osap_omr.lyrics import _monotonic_align, _split_box_into_syllables, attach_lyrics_to_measures
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import parse_page_spec
 
@@ -42,3 +46,89 @@ def test_audit_musicxml_detects_short_measure_and_large_leap(tmp_path: Path) -> 
     kinds = {i.kind for i in report.issues}
     assert "duration_short" in kinds
     assert "large_leap" in kinds
+
+
+def test_split_box_into_syllables_and_filter_dynamics() -> None:
+    toks = _split_box_into_syllables("Vos - tre al-tâ o-lo-rós mf 12", 0.0, 400.0, 1000.0)
+    assert [(t.text, t.syllabic) for t in toks] == [
+        ("Vos", "begin"),
+        ("tre", "end"),
+        ("al", "begin"),
+        ("tâ", "end"),
+        ("o", "begin"),
+        ("lo", "middle"),
+        ("rós", "end"),
+    ]
+    assert all(0.0 <= t.x_rel <= 0.4 for t in toks)
+
+
+def test_monotonic_align_and_attach_lyrics_skips_tied_notes() -> None:
+    m1 = stream.Measure(number=1)
+    m1.append(meter.TimeSignature("2/4"))
+    n1 = note.Note("C4", quarterLength=1.0)
+    n2 = note.Note("D4", quarterLength=1.0)
+    n2.tie = tie.Tie("start")
+    m1.append([n1, n2])
+
+    m2 = stream.Measure(number=2)
+    n3 = note.Note("D4", quarterLength=1.0)
+    n3.tie = tie.Tie("stop")  # nota ligada: NO debe recibir sílaba nueva
+    n4 = note.Note("E4", quarterLength=1.0)
+    m2.append([n3, n4])
+
+    toks = _split_box_into_syllables("A - ve Ma", 100.0, 900.0, 1000.0)
+    assert _monotonic_align([0.15, 0.50, 0.85], [0.1, 0.45, 0.88]) == [0, 1, 2]
+    attached = attach_lyrics_to_measures([m1, m2], toks)
+    assert attached == 3
+    assert n1.lyrics[0].text == "A"
+    assert n2.lyrics[0].text == "ve"
+    assert len(n3.lyrics) == 0
+    assert n4.lyrics[0].text == "Ma"
+
+
+def _write_single_staff_xml(path: Path, *, fifths: int, beats: int, beat_type: int, clef_sign: str, clef_line: int) -> None:
+    path.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>{fifths}</fifths></key>
+        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>
+        <clef><sign>{clef_sign}</sign><line>{clef_line}</line></clef>
+      </attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>{beats}</duration><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>""",
+        encoding="utf-8",
+    )
+
+
+def test_assemble_score_uses_consensus_key_meter_and_clef(tmp_path: Path) -> None:
+    # 2 pentagramas dicen 1# (Sol mayor) y 2/4; 1 pentagrama falla con 0 y 3/4 -> gana consenso (1#, 2/4)
+    x1 = tmp_path / "s1.musicxml"
+    x2 = tmp_path / "s2.musicxml"
+    x3 = tmp_path / "s3.musicxml"
+    _write_single_staff_xml(x1, fifths=1, beats=2, beat_type=4, clef_sign="G", clef_line=2)
+    _write_single_staff_xml(x2, fifths=1, beats=2, beat_type=4, clef_sign="G", clef_line=2)
+    _write_single_staff_xml(x3, fifths=0, beats=3, beat_type=4, clef_sign="F", clef_line=4)
+
+    out_xml = tmp_path / "assembled.musicxml"
+    summary = assemble_score(
+        [
+            StaffOmrResult(page_number=1, system_index=0, staff_index=0, xml_path=x1),
+            StaffOmrResult(page_number=1, system_index=0, staff_index=1, xml_path=x2),
+            StaffOmrResult(page_number=1, system_index=0, staff_index=2, xml_path=x3),
+        ],
+        out_xml,
+        extract_lyrics=False,
+    )
+    assert summary.detected_key_sharps == 1
+    assert summary.detected_time_signatures == ["2/4"]
+    assert summary.detected_clefs == {"Voz": "G2", "Teclado (MD)": "G2", "Teclado (MI)": "F4"}
+
+    parsed = converter.parse(str(out_xml))
+    assert len(parsed.parts) == 3

@@ -16,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+lyrics = [
+    "rapidocr-onnxruntime>=1.3.0",
+]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",

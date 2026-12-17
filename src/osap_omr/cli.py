@@ -30,7 +30,12 @@ def main() -> int:
     conv.add_argument("--pages", default=None, help="Rango de páginas 1-based (ej. '1', '1-3', 'all').")
     conv.add_argument("--engine", default="homr", choices=["homr", "audiveris"], help="Motor OMR.")
     conv.add_argument("--dpi", type=int, default=300, help="Resolución de renderizado PDF.")
-    conv.add_argument("--key", default=None, help="Armadura opcional (ej. 'G', 'F', 'Bb', 'D') para corregir OMR.")
+    conv.add_argument("--key", default=None, help="Armadura opcional (ej. 'G', 'F', 'Bb', 'D') para forzar consenso.")
+    conv.add_argument(
+        "--no-lyrics",
+        action="store_true",
+        help="Desactiva la extracción OCR de letra coral bajo pentagramas vocales.",
+    )
     conv.add_argument(
         "--whole-page",
         action="store_true",
@@ -95,36 +100,47 @@ def main() -> int:
         crops = crop_staff_images(p.image_path, systems, staves_dir, p.page_number)
         layout_summary.append({"page": p.page_number, "staves": len(staves), "systems": sys_sizes})
 
-        for sys_idx, staff_idx, crop_path in crops:
+        for crop in crops:
             t_st = time.perf_counter()
             try:
-                xml_path = run_engine(args.engine, crop_path, omr_dir)
+                xml_path = run_engine(args.engine, crop.crop_path, omr_dir)
                 staff_results.append(
                     StaffOmrResult(
                         page_number=p.page_number,
-                        system_index=sys_idx,
-                        staff_index=staff_idx,
+                        system_index=crop.system_index,
+                        staff_index=crop.staff_index,
                         xml_path=xml_path,
+                        crop=crop,
                     )
                 )
-                print(f"    p{p.page_number} sys{sys_idx + 1} st{staff_idx + 1}: OK ({round(time.perf_counter() - t_st, 1)}s)")
+                print(
+                    f"    p{p.page_number} sys{crop.system_index + 1} st{crop.staff_index + 1}: "
+                    f"OK ({round(time.perf_counter() - t_st, 1)}s)",
+                    flush=True,
+                )
             except OmrEngineError as exc:
-                print(f"    p{p.page_number} sys{sys_idx + 1} st{staff_idx + 1}: ERROR ({exc})")
+                print(
+                    f"    p{p.page_number} sys{crop.system_index + 1} st{crop.staff_index + 1}: ERROR ({exc})",
+                    flush=True,
+                )
 
     assembled_xml = args.out / f"{args.pdf.stem}_assembled.musicxml"
-    assemble_score(
+    asm = assemble_score(
         staff_results,
         assembled_xml,
         title=args.pdf.stem.replace("_", " ").title(),
         key_override=args.key,
+        extract_lyrics=not args.no_lyrics,
     )
     report = audit_musicxml(assembled_xml)
     total_s = round(time.perf_counter() - t0, 1)
     print(
         f"\nENSAMBLADO en {total_s}s -> {assembled_xml}\n"
-        f"  partes={report.parts_count} | compases_totales={report.total_measures} "
+        f"  partes={report.parts_count} | compases_por_parte={asm.measures_per_part} "
         f"| notas={report.total_notes} | exactitud_ritmica={report.rhythm_accuracy_pct}% "
-        f"| incidencias={len(report.issues)}"
+        f"| incidencias={len(report.issues)}\n"
+        f"  consenso: armadura={asm.detected_key_sharps} | compas={asm.detected_time_signatures} "
+        f"| claves={asm.detected_clefs} | silabas_letra={asm.lyrics_attached}"
     )
     report_path = args.out / "audit_report.json"
     report_path.write_text(
@@ -135,6 +151,14 @@ def main() -> int:
                 "mode": "segmented",
                 "total_elapsed_s": total_s,
                 "layout": layout_summary,
+                "assembly": {
+                    "parts_count": asm.parts_count,
+                    "measures_per_part": asm.measures_per_part,
+                    "detected_key_sharps": asm.detected_key_sharps,
+                    "detected_time_signatures": asm.detected_time_signatures,
+                    "detected_clefs": asm.detected_clefs,
+                    "lyrics_attached": asm.lyrics_attached,
+                },
                 "assembled_xml": str(assembled_xml),
                 "report": report.to_dict(),
             },

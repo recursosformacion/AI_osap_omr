@@ -1,0 +1,313 @@
+"""OCR de letra coral y alineación monótona de sílabas a notas con `rapidocr-onnxruntime`."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from music21 import chord, note, stream
+from PIL import Image
+
+from osap_omr.layout import StaffCrop
+
+# Expresiones musicales/dinámicas frecuentes que NO son letra coral
+_NON_LYRIC_TOKENS = frozenset(
+    {
+        "p",
+        "pp",
+        "ppp",
+        "mp",
+        "mf",
+        "f",
+        "ff",
+        "fff",
+        "sf",
+        "sfz",
+        "fp",
+        "rfz",
+        "cresc",
+        "cresc.",
+        "dim",
+        "dim.",
+        "decresc",
+        "decresc.",
+        "rit",
+        "rit.",
+        "rall",
+        "rall.",
+        "accel",
+        "accel.",
+        "fine",
+        "d.c.",
+        "d.s.",
+        "ped",
+        "ped.",
+        "unis",
+        "unis.",
+        "div",
+        "div.",
+        "tutti",
+        "solo",
+        "cor",
+        "veus",
+        "s.",
+        "a.",
+        "t.",
+        "b.",
+        "sop.",
+        "alt.",
+        "ten.",
+        "bas.",
+        "dolce",
+        "espress.",
+        "espressivo",
+        "legato",
+        "staccato",
+        "marcato",
+    }
+)
+
+_OCR_SINGLETON: Any = None
+
+
+@dataclass
+class LyricToken:
+    text: str
+    x_rel: float  # posición horizontal normalizada [0.0, 1.0] dentro del pentagrama
+    syllabic: str = "single"  # "single" | "begin" | "middle" | "end"
+    verse: int = 1
+
+
+def _get_ocr() -> Any:
+    global _OCR_SINGLETON
+    if _OCR_SINGLETON is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _OCR_SINGLETON = RapidOCR()
+    return _OCR_SINGLETON
+
+
+def _is_non_lyric(text: str) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    # Números sueltos (números de compás o página) o solo puntuación
+    if re.fullmatch(r"[\d\W_]+", cleaned):
+        return True
+    low = cleaned.lower().strip("()[]*")
+    return low in _NON_LYRIC_TOKENS
+
+
+def _split_box_into_syllables(text: str, x0: float, x1: float, band_width: float) -> list[LyricToken]:
+    """Divide una caja de texto OCR en sílabas con su posición horizontal estimada."""
+    raw = text.strip()
+    if not raw or band_width <= 0:
+        return []
+
+    # Normalizar guiones rodeados de espacios ("Vos - tre" -> "Vos-tre")
+    normalized = re.sub(r"\s*[-–—]\s*", "-", raw)
+    # Limpiar caracteres basura en bordes
+    normalized = re.sub(r"[_|~]+", "", normalized).strip()
+    if not normalized:
+        return []
+
+    # Dividir por espacios en palabras, preservando posición aproximada por índice de carácter
+    total_chars = max(len(normalized), 1)
+    box_w = max(x1 - x0, 1.0)
+    tokens: list[LyricToken] = []
+
+    cursor = 0
+    for word in normalized.split():
+        idx = normalized.find(word, cursor)
+        if idx < 0:
+            idx = cursor
+        cursor = idx + len(word)
+
+        if _is_non_lyric(word.strip("-")):
+            continue
+
+        leading_dash = word.startswith("-")
+        trailing_dash = word.endswith("-")
+        parts = [p for p in word.split("-") if p]
+        if not parts:
+            continue
+
+        # Posición de cada sub-sílaba dentro de la palabra
+        sub_cursor = 0
+        for p_idx, part in enumerate(parts):
+            if _is_non_lyric(part):
+                continue
+            p_pos = word.find(part, sub_cursor)
+            if p_pos < 0:
+                p_pos = sub_cursor
+            sub_cursor = p_pos + len(part)
+
+            char_mid = idx + p_pos + len(part) / 2.0
+            x_px = x0 + (char_mid / total_chars) * box_w
+            x_rel = max(0.0, min(1.0, x_px / band_width))
+
+            if len(parts) == 1:
+                if leading_dash and trailing_dash:
+                    syl = "middle"
+                elif leading_dash:
+                    syl = "end"
+                elif trailing_dash:
+                    syl = "begin"
+                else:
+                    syl = "single"
+            elif p_idx == 0:
+                syl = "middle" if leading_dash else "begin"
+            elif p_idx == len(parts) - 1:
+                syl = "middle" if trailing_dash else "end"
+            else:
+                syl = "middle"
+
+            tokens.append(LyricToken(text=part, x_rel=x_rel, syllabic=syl))
+
+    return tokens
+
+
+def extract_lyrics_from_crop(crop: StaffCrop, *, min_score: float = 0.45) -> list[LyricToken]:
+    """Extrae sílabas de letra coral bajo un pentagrama recortado usando RapidOCR."""
+    img = Image.open(crop.crop_path).convert("RGB")
+    w, h = img.size
+
+    y0 = min(h, crop.staff_y_bottom + max(4, round(crop.line_spacing * 0.45)))
+    y1 = min(h - 10, crop.staff_y_bottom + round(crop.line_spacing * 4.2))
+    x0 = max(0, crop.staff_x_left)
+    x1 = min(w, crop.staff_x_right)
+    if (y1 - y0) < 16 or (x1 - x0) < 40:
+        return []
+
+    band = img.crop((x0, y0, x1, y1))
+    gray = np.asarray(band.convert("L"))
+    ink_ratio = float((gray < 185).mean())
+    if ink_ratio < 0.002:
+        return []
+
+    ocr = _get_ocr()
+    result, _ = ocr(np.asarray(band))
+    if not result:
+        return []
+
+    band_w = float(x1 - x0)
+    raw_boxes: list[tuple[float, float, float, str]] = []
+    for box, text, score in result:
+        if float(score) < min_score or not text or _is_non_lyric(str(text)):
+            continue
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+        raw_boxes.append((min(xs), max(xs), sum(ys) / len(ys), str(text)))
+
+    if not raw_boxes:
+        return []
+
+    # Agrupar por líneas verticales (estrofa 1, estrofa 2...) si hay >1 línea clara separada >= 1.2 * line_spacing
+    raw_boxes.sort(key=lambda item: item[2])
+    line_gap = max(14.0, crop.line_spacing * 1.15)
+    lines: list[list[tuple[float, float, float, str]]] = []
+    for b in raw_boxes:
+        if not lines or abs(b[2] - lines[-1][0][2]) > line_gap:
+            lines.append([b])
+        else:
+            lines[-1].append(b)
+
+    tokens: list[LyricToken] = []
+    for verse_idx, line_boxes in enumerate(lines[:3], start=1):
+        line_boxes.sort(key=lambda item: item[0])
+        for bx0, bx1, _by, text in line_boxes:
+            for tok in _split_box_into_syllables(text, bx0, bx1, band_w):
+                tok.verse = verse_idx
+                tokens.append(tok)
+
+    return tokens
+
+
+def _collect_singable_notes(measures: list[stream.Measure]) -> list[tuple[float, note.NotRest]]:
+    """Devuelve lista de `(posición_óptica_normalizada, nota)` para notas cantables.
+
+    En grabado musical el ancho horizontal de una figura crece aproximadamente como `dur ** 0.5`
+    (una blanca ocupa ~1.5x una corchea, no 4x), lo que alinea mucho mejor las sílabas OCR.
+    """
+    entries: list[tuple[float, note.NotRest]] = []
+    optical_x = 0.0
+    for m in measures:
+        for el in m.notesAndRests:
+            dur = max(float(el.duration.quarterLength), 0.125)
+            width = dur**0.5
+            if isinstance(el, (note.Note, chord.Chord)) and (
+                el.tie is None or el.tie.type not in ("stop", "continue")
+            ):
+                entries.append((optical_x + width * 0.2, el))
+            optical_x += width
+        optical_x += 0.35  # ancho visual aproximado de la barra de compás
+
+    if not entries or optical_x <= 0:
+        return []
+
+    # Desplazamiento inicial (~8%) porque clave + armadura + compás ocupan el extremo izquierdo del pentagrama
+    return [(0.08 + 0.90 * (pos / optical_x), el) for pos, el in entries]
+
+
+def _monotonic_align(token_xs: list[float], note_xs: list[float]) -> list[int]:
+    """Asigna cada token `i` a un índice de nota estrictamente creciente minimizando sum(|x_i - t_{j_i}|)."""
+    k = len(token_xs)
+    m = len(note_xs)
+    if k == 0 or m == 0:
+        return []
+    if k >= m:
+        return list(range(m))
+
+    inf = float("inf")
+    dp = [[inf] * m for _ in range(k)]
+    parent = [[-1] * m for _ in range(k)]
+
+    for j in range(m - k + 1):
+        dp[0][j] = abs(token_xs[0] - note_xs[j])
+
+    for i in range(1, k):
+        best_prev_val = inf
+        best_prev_j = -1
+        for j in range(i, m - k + i + 1):
+            if dp[i - 1][j - 1] < best_prev_val:
+                best_prev_val = dp[i - 1][j - 1]
+                best_prev_j = j - 1
+            dp[i][j] = best_prev_val + abs(token_xs[i] - note_xs[j])
+            parent[i][j] = best_prev_j
+
+    last_j = min(range(k - 1, m), key=lambda j: dp[k - 1][j])
+    assignment = [0] * k
+    cur = last_j
+    for i in range(k - 1, -1, -1):
+        assignment[i] = cur
+        cur = parent[i][cur]
+    return assignment
+
+
+def attach_lyrics_to_measures(measures: list[stream.Measure], tokens: list[LyricToken]) -> int:
+    """Inyecta los `LyricToken` como `<lyric>` de `music21` en las notas cantables de los compases."""
+    if not tokens or not measures:
+        return 0
+    singable = _collect_singable_notes(measures)
+    if not singable:
+        return 0
+
+    note_xs = [x for x, _ in singable]
+    by_verse: dict[int, list[LyricToken]] = {}
+    for tok in tokens:
+        by_verse.setdefault(tok.verse, []).append(tok)
+
+    attached = 0
+    for verse, v_tokens in sorted(by_verse.items()):
+        v_tokens.sort(key=lambda t: t.x_rel)
+        # Si hay más tokens que notas, quedarnos con los len(singable) más centrados
+        effective = v_tokens[: len(singable)]
+        mapping = _monotonic_align([t.x_rel for t in effective], note_xs)
+        for tok, note_idx in zip(effective, mapping, strict=False):
+            target_note = singable[note_idx][1]
+            lyr = note.Lyric(text=tok.text, number=verse, syllabic=tok.syllabic)
+            target_note.lyrics.append(lyr)
+            attached += 1
+    return attached

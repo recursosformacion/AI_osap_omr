@@ -1,19 +1,24 @@
 """Recomposición multipágina y multisistema de pentagramas OMR en un único MusicXML.
 
-Alinea verticalmente los pentagramas de cada sistema (incluso cuando cambia el número
-de voces entre sistemas, p. ej. 1 voz + órgano -> 2 voces + órgano, o solo piano -> SATB + piano),
-rellena con silencios de compás completo las voces ausentes en un sistema, y unifica
-numeración correlativa de compases en un único `Score` de `music21`.
+Fase 2:
+- Alinea verticalmente los pentagramas de cada sistema (incluso cuando cambia el número
+  de voces entre sistemas, p. ej. 1 voz + órgano -> 2 voces + órgano, o solo piano -> SATB + piano).
+- Consenso automático de armadura (`KeySignature`), compás (`TimeSignature`) y clave por voz (`Clef`)
+  a partir de todos los pentagramas reconocidos, evitando errores aislados del motor OMR.
+- Inyección opcional de letras corales OCR en las partes vocales.
 """
 
 from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from music21 import clef, converter, key, meter, note, stream
+
+from osap_omr.layout import StaffCrop
+from osap_omr.lyrics import attach_lyrics_to_measures, extract_lyrics_from_crop
 
 
 @dataclass
@@ -22,6 +27,18 @@ class StaffOmrResult:
     system_index: int
     staff_index: int  # 0-based dentro del sistema
     xml_path: Path
+    crop: StaffCrop | None = None
+
+
+@dataclass
+class AssemblySummary:
+    out_xml: Path
+    parts_count: int
+    measures_per_part: int
+    detected_key_sharps: int
+    detected_time_signatures: list[str] = field(default_factory=list)
+    detected_clefs: dict[str, str] = field(default_factory=dict)
+    lyrics_attached: int = 0
 
 
 def _extract_measures_from_xml(xml_path: Path) -> list[stream.Measure]:
@@ -50,6 +67,15 @@ def _slot_mapping(staff_count: int, max_staves: int) -> list[int]:
     return list(range(staff_count))
 
 
+def _is_vocal_slot(slot: int, max_staves: int) -> bool:
+    """Indica si un slot corresponde a una parte vocal susceptible de llevar letra."""
+    if max_staves == 1:
+        return True
+    if max_staves == 2:
+        return False
+    return slot < max_staves - 2
+
+
 def _part_label(slot: int, max_staves: int) -> str:
     if max_staves == 4:
         return ["Voz 1", "Voz 2", "Teclado (MD)", "Teclado (MI)"][slot]
@@ -69,6 +95,81 @@ def _dominant_measure_count(staff_measures: list[list[stream.Measure]]) -> int:
     return Counter(counts).most_common(1)[0][0]
 
 
+def _consensus_time_signature(staff_measures: list[list[stream.Measure]]) -> meter.TimeSignature | None:
+    """Devuelve el compás por consenso entre todos los pentagramas de un sistema."""
+    votes: Counter[str] = Counter()
+    for ms in staff_measures:
+        if not ms:
+            continue
+        for ts in ms[0].getElementsByClass(meter.TimeSignature):
+            votes[ts.ratioString] += 1
+            break
+    if not votes:
+        return None
+    winner = votes.most_common(1)[0][0]
+    return meter.TimeSignature(winner)
+
+
+def _consensus_key_sharps(all_system_measures: list[list[list[stream.Measure]]]) -> int:
+    """Devuelve la armadura (número de sostenidos/bemoles) por consenso global entre todos los pentagramas."""
+    votes: Counter[int] = Counter()
+    for sys_ms in all_system_measures:
+        for ms in sys_ms:
+            if not ms:
+                continue
+            for ks in ms[0].getElementsByClass(key.KeySignature):
+                votes[int(ks.sharps)] += 1
+                break
+    if not votes:
+        return 0
+    return votes.most_common(1)[0][0]
+
+
+def _build_clef(sign: str, line: int, octave_change: int = 0) -> clef.Clef:
+    if sign == "F" and line == 4:
+        return clef.BassClef()
+    if sign == "G" and line == 2 and octave_change == -1:
+        return clef.Treble8vbClef()
+    if sign == "G" and line == 2:
+        return clef.TrebleClef()
+    if sign == "C" and line == 3:
+        return clef.AltoClef()
+    if sign == "C" and line == 4:
+        return clef.TenorClef()
+    c = clef.Clef()
+    c.sign = sign
+    c.line = line
+    c.octaveChange = octave_change
+    return c
+
+
+def _consensus_slot_clefs(
+    ordered_systems: list[tuple[list[int], list[list[stream.Measure]]]],
+    max_staves: int,
+) -> dict[int, tuple[str, int, int]]:
+    """Calcula la clave dominante por parte/slot en toda la partitura."""
+    votes_by_slot: dict[int, Counter[tuple[str, int, int]]] = {s: Counter() for s in range(max_staves)}
+    for slots, raw_measures in ordered_systems:
+        for slot, ms in zip(slots, raw_measures, strict=False):
+            if not ms:
+                continue
+            for c in ms[0].getElementsByClass(clef.Clef):
+                sign = str(getattr(c, "sign", "G") or "G")
+                line = int(getattr(c, "line", 2) or 2)
+                oct_chg = int(getattr(c, "octaveChange", 0) or 0)
+                votes_by_slot[slot][(sign, line, oct_chg)] += 1
+                break
+
+    result: dict[int, tuple[str, int, int]] = {}
+    for slot in range(max_staves):
+        if votes_by_slot[slot]:
+            result[slot] = votes_by_slot[slot].most_common(1)[0][0]
+        else:
+            # Fallback estándar: último pentagrama en clave de Fa si hay teclado
+            result[slot] = ("F", 4, 0) if (slot == max_staves - 1 and max_staves >= 2) else ("G", 2, 0)
+    return result
+
+
 def _make_rest_measure(number: int, bar_ql: float, *, include_ts: meter.TimeSignature | None = None) -> stream.Measure:
     m = stream.Measure(number=number)
     if include_ts is not None:
@@ -84,9 +185,9 @@ def assemble_score(
     *,
     title: str | None = None,
     key_override: str | None = None,
-) -> Path:
-    """Ensambla todos los pentagramas procesados en un único MusicXML alineado."""
-    # Agrupar por (page_number, system_index) en orden de lectura
+    extract_lyrics: bool = True,
+) -> AssemblySummary:
+    """Ensambla todos los pentagramas procesados en un único MusicXML alineado con consenso Fase 2."""
     grouped: dict[tuple[int, int], list[StaffOmrResult]] = {}
     for res in staff_results:
         grouped.setdefault((res.page_number, res.system_index), []).append(res)
@@ -98,6 +199,22 @@ def assemble_score(
     max_staves = max((len(grouped[k]) for k in ordered_keys), default=0)
     if max_staves == 0:
         raise ValueError("No hay pentagramas procesados para ensamblar.")
+
+    # Pre-cargar compases de todos los sistemas para calcular consensos globales antes de montar
+    system_payloads: list[tuple[list[StaffOmrResult], list[int], list[list[stream.Measure]]]] = []
+    for sys_key in ordered_keys:
+        sys_items = grouped[sys_key]
+        raw_measures = [_extract_measures_from_xml(item.xml_path) for item in sys_items]
+        slots = _slot_mapping(len(sys_items), max_staves)
+        system_payloads.append((sys_items, slots, raw_measures))
+
+    if key_override:
+        global_sharps = int(key.Key(key_override).sharps)
+    else:
+        global_sharps = _consensus_key_sharps([rm for _, _, rm in system_payloads])
+    global_ks = key.KeySignature(global_sharps)
+
+    slot_clefs = _consensus_slot_clefs([(slots, rm) for _, slots, rm in system_payloads], max_staves)
 
     score = stream.Score()
     if title:
@@ -111,72 +228,75 @@ def assemble_score(
         p.partName = _part_label(slot, max_staves)
         parts.append(p)
 
-    # Consenso de armadura global si no hay override
-    override_ks: key.KeySignature | None = None
-    if key_override:
-        override_ks = key.KeySignature(key.Key(key_override).sharps)
-
     current_measure_no = 1
     last_ts: meter.TimeSignature = meter.TimeSignature("4/4")
+    seen_ts: list[str] = []
+    lyrics_attached = 0
 
-    for sys_idx, sys_key in enumerate(ordered_keys):
-        sys_items = grouped[sys_key]
-        raw_measures = [_extract_measures_from_xml(item.xml_path) for item in sys_items]
+    for sys_idx, (sys_items, slots, raw_measures) in enumerate(system_payloads):
         n_measures = _dominant_measure_count(raw_measures)
         if n_measures == 0:
             continue
 
-        # Detectar compás dominante del sistema
-        sys_ts: meter.TimeSignature | None = None
-        for ms in raw_measures:
-            for m in ms[:1]:
-                if m.timeSignature is not None:
-                    sys_ts = m.timeSignature
-                    break
-            if sys_ts is not None:
-                break
+        sys_ts = _consensus_time_signature(raw_measures)
+        ts_changed = False
         if sys_ts is not None:
+            if sys_idx == 0 or sys_ts.ratioString != last_ts.ratioString:
+                ts_changed = True
+                if not seen_ts or seen_ts[-1] != sys_ts.ratioString:
+                    seen_ts.append(sys_ts.ratioString)
             last_ts = sys_ts
         bar_ql = float(last_ts.barDuration.quarterLength)
 
-        slots = _slot_mapping(len(sys_items), max_staves)
-        slot_to_measures: dict[int, list[stream.Measure]] = {
-            slot: raw_measures[i] for i, slot in enumerate(slots)
+        slot_to_item: dict[int, tuple[StaffOmrResult, list[stream.Measure]]] = {
+            slot: (sys_items[i], raw_measures[i]) for i, slot in enumerate(slots)
         }
 
         for slot in range(max_staves):
-            ms = slot_to_measures.get(slot)
+            entry = slot_to_item.get(slot)
+            sys_built_measures: list[stream.Measure] = []
             for m_offset in range(n_measures):
                 m_num = current_measure_no + m_offset
-                if ms and m_offset < len(ms):
-                    m_copy = deepcopy(ms[m_offset])
+                if entry is not None and m_offset < len(entry[1]):
+                    m_copy = deepcopy(entry[1][m_offset])
                     m_copy.number = m_num
-                    # En el primer compás del sistema 0, aplicar armadura override si se pidió
-                    if sys_idx == 0 and m_offset == 0 and override_ks is not None:
+                    if m_offset == 0:
+                        # Limpiar claves/armaduras/compases redundantes emitidos por homr al inicio del sistema
                         for old_ks in list(m_copy.getElementsByClass(key.KeySignature)):
                             m_copy.remove(old_ks)
-                        m_copy.insert(0, deepcopy(override_ks))
-                    # Limpiar cambios redundantes de clave/armadura en sistemas siguientes si homr los repitió
-                    if sys_idx > 0 and m_offset == 0:
-                        if override_ks is not None:
-                            for old_ks in list(m_copy.getElementsByClass(key.KeySignature)):
-                                m_copy.remove(old_ks)
                         for old_ts in list(m_copy.getElementsByClass(meter.TimeSignature)):
-                            if old_ts.ratioString == last_ts.ratioString:
-                                m_copy.remove(old_ts)
-                    parts[slot].append(m_copy)
+                            m_copy.remove(old_ts)
+                        for old_c in list(m_copy.getElementsByClass(clef.Clef)):
+                            m_copy.remove(old_c)
+
+                        if sys_idx == 0:
+                            c_sign, c_line, c_oct = slot_clefs[slot]
+                            m_copy.insert(0, _build_clef(c_sign, c_line, c_oct))
+                            m_copy.insert(0, deepcopy(global_ks))
+                            m_copy.insert(0, deepcopy(last_ts))
+                        elif ts_changed:
+                            m_copy.insert(0, deepcopy(last_ts))
+                    sys_built_measures.append(m_copy)
                 else:
                     rest_m = _make_rest_measure(
                         m_num,
                         bar_ql,
-                        include_ts=last_ts if (sys_idx == 0 and m_offset == 0) else None,
+                        include_ts=last_ts if (sys_idx == 0 and m_offset == 0) or (ts_changed and m_offset == 0) else None,
                     )
                     if sys_idx == 0 and m_offset == 0:
-                        default_clef = clef.BassClef() if slot == max_staves - 1 and max_staves >= 2 else clef.TrebleClef()
-                        rest_m.insert(0, default_clef)
-                        if override_ks is not None:
-                            rest_m.insert(0, deepcopy(override_ks))
-                    parts[slot].append(rest_m)
+                        c_sign, c_line, c_oct = slot_clefs[slot]
+                        rest_m.insert(0, _build_clef(c_sign, c_line, c_oct))
+                        rest_m.insert(0, deepcopy(global_ks))
+                    sys_built_measures.append(rest_m)
+
+            # Inyectar letra OCR en partes vocales que tengan recorte de imagen
+            if extract_lyrics and entry is not None and entry[0].crop is not None and _is_vocal_slot(slot, max_staves):
+                tokens = extract_lyrics_from_crop(entry[0].crop)
+                if tokens:
+                    lyrics_attached += attach_lyrics_to_measures(sys_built_measures, tokens)
+
+            for m_built in sys_built_measures:
+                parts[slot].append(m_built)
 
         current_measure_no += n_measures
 
@@ -185,4 +305,17 @@ def assemble_score(
 
     out_xml.parent.mkdir(parents=True, exist_ok=True)
     score.write("musicxml", fp=str(out_xml))
-    return out_xml
+
+    clefs_readable = {
+        _part_label(s, max_staves): f"{sig}{ln}" + ("-8vb" if oc == -1 else "")
+        for s, (sig, ln, oc) in slot_clefs.items()
+    }
+    return AssemblySummary(
+        out_xml=out_xml,
+        parts_count=len(parts),
+        measures_per_part=current_measure_no - 1,
+        detected_key_sharps=global_sharps,
+        detected_time_signatures=seen_ts or [last_ts.ratioString],
+        detected_clefs=clefs_readable,
+        lyrics_attached=lyrics_attached,
+    )

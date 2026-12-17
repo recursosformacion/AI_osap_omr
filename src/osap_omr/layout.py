@@ -43,6 +43,18 @@ class SystemBand:
         return self.staves[-1].y_bottom
 
 
+@dataclass
+class StaffCrop:
+    system_index: int
+    staff_index: int
+    crop_path: Path
+    staff_y_top: int
+    staff_y_bottom: int
+    staff_x_left: int
+    staff_x_right: int
+    line_spacing: float
+
+
 def _find_horizontal_line_centers(ink: np.ndarray, min_density: float = 0.28) -> list[int]:
     """Devuelve el centro vertical (y) de cada línea horizontal larga."""
     row_density = ink.mean(axis=1)
@@ -72,14 +84,16 @@ def detect_staves(gray: np.ndarray) -> list[StaffBand]:
     if len(centers) < 5:
         return []
 
-    # Agrupar líneas consecutivas con espaciado típico de pentagrama (8..45 px a 300 DPI)
+    # Agrupar líneas consecutivas con espaciado típico de pentagrama real (12..45 px a 300 DPI).
+    # Un umbral >= 12 px evita detectar facsímiles en miniatura de portadas editoriales.
+    min_staff_width = int(w * 0.35)
     staves: list[StaffBand] = []
     i = 0
     while i <= len(centers) - 5:
         window = centers[i : i + 5]
         gaps = [window[k + 1] - window[k] for k in range(4)]
         med = float(np.median(gaps))
-        if 7.0 <= med <= 45.0 and all(abs(g - med) <= max(3.5, med * 0.35) for g in gaps):
+        if 12.0 <= med <= 45.0 and all(abs(g - med) <= max(3.5, med * 0.35) for g in gaps):
             y_top = window[0]
             y_bottom = window[-1]
             # Estimar x_left / x_right del pentagrama ignorando sombras de los bordes del escaneo (3%)
@@ -89,6 +103,9 @@ def detect_staves(gray: np.ndarray) -> list[StaffBand]:
             xs = np.where(col_hits)[0]
             x_left = int(xs[0]) + margin if len(xs) > 0 else margin
             x_right = int(xs[-1]) + margin if len(xs) > 0 else w - margin - 1
+            if (x_right - x_left) < min_staff_width:
+                i += 1
+                continue
             staves.append(
                 StaffBand(
                     index=len(staves),
@@ -144,10 +161,10 @@ def crop_staff_images(
     systems: list[SystemBand],
     out_dir: Path,
     page_number: int,
-) -> list[tuple[int, int, Path]]:
+) -> list[StaffCrop]:
     """Recorta cada pentagrama individual con margen seguro y borde blanco limpio.
 
-    Devuelve lista de `(system_idx, staff_idx_in_system, crop_path)`.
+    Devuelve lista de `StaffCrop` con las coordenadas exactas del pentagrama dentro del recorte.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     img = Image.open(page_image_path).convert("L")
@@ -156,7 +173,7 @@ def crop_staff_images(
     all_staves = [st for sys_band in systems for st in sys_band.staves]
     flat_pos = {st.index: pos for pos, st in enumerate(all_staves)}
 
-    crops: list[tuple[int, int, Path]] = []
+    crops: list[StaffCrop] = []
     for sys_band in systems:
         for s_idx, st in enumerate(sys_band.staves):
             pos = flat_pos[st.index]
@@ -187,5 +204,16 @@ def crop_staff_images(
 
             crop_path = out_dir / f"p{page_number:03d}_sys{sys_band.index + 1:02d}_st{s_idx + 1:02d}.png"
             canvas.save(crop_path)
-            crops.append((sys_band.index, s_idx, crop_path))
+            crops.append(
+                StaffCrop(
+                    system_index=sys_band.index,
+                    staff_index=s_idx,
+                    crop_path=crop_path,
+                    staff_y_top=st.y_top - y0 + border,
+                    staff_y_bottom=st.y_bottom - y0 + border,
+                    staff_x_left=st.x_left - x0 + border,
+                    staff_x_right=st.x_right - x0 + border,
+                    line_spacing=st.line_spacing,
+                )
+            )
     return crops
