@@ -284,6 +284,56 @@ def create_app(work_root: Path | None = None) -> Any:
             raise HTTPException(status_code=404, detail="Comparación óptica no disponible")
         return HTMLResponse(Path(state.visual_diff_path).read_text(encoding="utf-8"))
 
+    @app.get("/v1/arrange/presets")
+    def get_arrange_presets() -> dict[str, Any]:
+        from osap_omr.arranger import list_presets
+
+        return {"presets": list_presets()}
+
+    @app.post("/v1/arrange")
+    async def arrange_endpoint(
+        file: Annotated[UploadFile, File(...)],
+        preset: Annotated[str, Form()] = "satb",
+        transpose_semitones: Annotated[int, Form()] = 0,
+    ) -> FileResponse:
+        from osap_omr.arranger import PRESETS, arrange_score
+
+        if preset not in PRESETS:
+            raise HTTPException(status_code=422, detail=f"Formación no soportada: {preset}")
+        if not -12 <= transpose_semitones <= 12:
+            raise HTTPException(status_code=422, detail="La transposición debe estar entre -12 y +12 semitonos.")
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="MusicXML vacío")
+        arr_dir = manager.work_root / f"arr_{uuid.uuid4().hex[:12]}"
+        arr_dir.mkdir(parents=True, exist_ok=True)
+        src_name = Path(file.filename or "score.musicxml").name
+        src_path = arr_dir / src_name
+        src_path.write_bytes(data)
+        out_path = arr_dir / f"{src_path.stem}_{preset}.musicxml"
+        try:
+            summary = arrange_score(
+                src_path,
+                out_path,
+                preset=preset,
+                transpose_semitones=transpose_semitones,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"No se pudo adaptar la partitura: {exc}") from exc
+        return FileResponse(
+            str(out_path),
+            media_type="application/vnd.recordare.musicxml+xml",
+            filename=out_path.name,
+            headers={
+                "X-Arrange-Preset": summary.preset,
+                "X-Arrange-Mode": summary.mode,
+                "X-Arrange-Key": summary.detected_key,
+                "X-Arrange-Parts": str(summary.parts_count),
+                "X-Arrange-Measures": str(summary.measures_count),
+                "X-Arrange-Parallels-Avoided": str(summary.parallel_fifths_avoided),
+            },
+        )
+
     @app.post("/v1/arrange/satb")
     async def arrange_satb_endpoint(
         file: Annotated[UploadFile, File(...)],

@@ -74,6 +74,21 @@ def main() -> int:
         help="Mantiene el acompañamiento (teclado/órgano) además de las 4 voces SATB.",
     )
 
+    adapt_cmd = sub.add_parser("arrange", help="Adapta un MusicXML a cualquier formación (coro, cámara, orquesta, piano).")
+    adapt_cmd.add_argument("xml", type=Path, help="MusicXML de entrada.")
+    adapt_cmd.add_argument("--out", type=Path, required=True, help="Ruta del MusicXML adaptado.")
+    adapt_cmd.add_argument(
+        "--preset",
+        default="satb",
+        help="Formación destino (satb, satb_accomp, ssa, ttbb, string_quartet, string_orchestra, woodwind_quintet, brass_quintet, chamber_orchestra, piano_reduction).",
+    )
+    adapt_cmd.add_argument(
+        "--transpose",
+        type=int,
+        default=0,
+        help="Transposición en semitonos (-12..+12).",
+    )
+
     args = parser.parse_args()
     if args.cmd == "serve":
         import uvicorn
@@ -90,6 +105,15 @@ def main() -> int:
             f"SATB ({res.mode}) generado -> {res.out_xml} | "
             f"tonalidad={res.detected_key} | partes={res.parts_count} | compases={res.measures_count} "
             f"| paralelas_evitadas={res.parallel_fifths_avoided}"
+        )
+        return 0
+    if args.cmd == "arrange":
+        from osap_omr.arranger import arrange_score
+
+        res2 = arrange_score(args.xml, args.out, preset=args.preset, transpose_semitones=args.transpose)
+        print(
+            f"{res2.preset_label} ({res2.mode}) -> {res2.out_xml} | "
+            f"tonalidad={res2.detected_key} | partes={res2.parts_count} | compases={res2.measures_count}"
         )
         return 0
     if args.cmd != "convert":
