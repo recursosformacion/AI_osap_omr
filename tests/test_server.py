@@ -48,6 +48,11 @@ def test_http_jobs_and_arrange_endpoints(tmp_path: Path) -> None:
     assert body["job_id"]
     assert body["filename"] == "test.pdf"
 
+    # 2b. POST /v1/jobs/{id}/cancel debe devolver status=cancelled
+    r_cancel = client.post(f"/v1/jobs/{body['job_id']}/cancel")
+    assert r_cancel.status_code == 200
+    assert r_cancel.json()["status"] == "cancelled"
+
     # 3. POST /v1/arrange (multipart MusicXML -> 200 con cabeceras)
     xml_bytes = _make_sample_musicxml(tmp_path)
     r_arr = client.post(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import shutil
 import subprocess
 from pathlib import Path
@@ -27,22 +28,31 @@ def _get_homr_runner() -> tuple[Any, Any, Any]:
         ort.set_default_logger_severity(3)
         use_gpu = bool(cuda_available() or rocm_available())
         download_weights(use_gpu, use_gpu, False)
-        cfg = ProcessingConfig(
-            enable_debug=False,
-            enable_cache=False,
-            write_staff_positions=False,
-            read_staff_positions=False,
-            max_staff_count=-1,
-            transformer_use_gpu=use_gpu,
-            segnet_use_gpu=use_gpu,
-            coreml_encoder=False,
-            detect_title=False,
-        )
-        xargs = XmlGeneratorArguments(
-            large_page=False,
-            metronome=None,
-            tempo=None,
-        )
+
+        # Compatible con distintas versiones de `homr` (max_staff_count vs selected_staff, detect_title vs title_detection)
+        cfg_params = set(inspect.signature(ProcessingConfig.__init__).parameters.keys())
+        all_cfg_opts: dict[str, Any] = {
+            "enable_debug": False,
+            "enable_cache": False,
+            "write_staff_positions": False,
+            "read_staff_positions": False,
+            "max_staff_count": -1,
+            "selected_staff": -1,
+            "transformer_use_gpu": use_gpu,
+            "segnet_use_gpu": use_gpu,
+            "coreml_encoder": False,
+            "detect_title": False,
+            "title_detection": False,
+        }
+        cfg = ProcessingConfig(**{k: v for k, v in all_cfg_opts.items() if k in cfg_params})
+
+        x_params = set(inspect.signature(XmlGeneratorArguments.__init__).parameters.keys())
+        all_x_opts: dict[str, Any] = {
+            "large_page": False,
+            "metronome": None,
+            "tempo": None,
+        }
+        xargs = XmlGeneratorArguments(**{k: v for k, v in all_x_opts.items() if k in x_params})
         _HOMR_READY = (process_image, cfg, xargs)
     return _HOMR_READY
 

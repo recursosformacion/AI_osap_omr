@@ -37,11 +37,12 @@ from osap_omr.visual_verify import run_visual_verification
 class JobState:
     job_id: str
     filename: str
-    status: str = "queued"  # queued | running | ready | failed
+    status: str = "queued"  # queued | running | ready | failed | cancelled
     pages_spec: str | None = None
     bars_per_system: int = 0
     extract_lyrics: bool = True
     visual_verify: bool = True
+    cancel_requested: bool = False
     pages_total: int = 0
     pages_done: int = 0
     created_at: float = field(default_factory=time.time)
@@ -115,6 +116,18 @@ class OmrJobManager:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def cancel(self, job_id: str) -> JobState | None:
+        with self._lock:
+            st = self._jobs.get(job_id)
+            if st is None:
+                return None
+            if st.status in ("queued", "running"):
+                st.cancel_requested = True
+                st.status = "cancelled"
+                st.error = "Conversión cancelada por el usuario."
+                st.finished_at = time.time()
+            return st
+
     def pending_count(self) -> int:
         return self._queue.qsize()
 
@@ -138,6 +151,9 @@ class OmrJobManager:
         if state is None:
             return
         with self._lock:
+            if state.cancel_requested:
+                state.status = "cancelled"
+                return
             state.status = "running"
 
         job_dir = self.work_root / job_id
@@ -154,6 +170,8 @@ class OmrJobManager:
         score_meta: ScoreMetadata | None = None
 
         for idx, p in enumerate(prepared, start=1):
+            if state.cancel_requested:
+                return
             arr = np.asarray(Image.open(p.image_path).convert("L"))
             staves = detect_staves(arr)
             systems = group_staves_into_systems(arr, staves)
@@ -162,6 +180,8 @@ class OmrJobManager:
                     score_meta = extract_score_metadata(p.image_path, staves[0].y_top)
                 crops = crop_staff_images(p.image_path, systems, staves_dir, p.page_number)
                 for crop in crops:
+                    if state.cancel_requested:
+                        return
                     try:
                         xml_path = run_engine("homr", crop.crop_path, omr_dir)
                         staff_results.append(
@@ -178,6 +198,8 @@ class OmrJobManager:
             with self._lock:
                 state.pages_done = idx
 
+        if state.cancel_requested:
+            return
         if not staff_results:
             raise RuntimeError("No se detectaron pentagramas reconocibles en el PDF.")
 
@@ -219,6 +241,9 @@ class OmrJobManager:
         report_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
         with self._lock:
+            if state.cancel_requested:
+                state.status = "cancelled"
+                return
             state.status = "ready"
             state.musicxml_path = str(assembled_xml)
             state.visual_diff_path = str(diff_html) if diff_html else None
@@ -262,6 +287,13 @@ def create_app(work_root: Path | None = None) -> FastAPI:
     @app.get("/v1/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
         state = manager.get(job_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Job no encontrado")
+        return state.to_public_dict()
+
+    @app.post("/v1/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        state = manager.cancel(job_id)
         if state is None:
             raise HTTPException(status_code=404, detail="Job no encontrado")
         return state.to_public_dict()
