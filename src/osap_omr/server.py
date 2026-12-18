@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
@@ -225,11 +227,8 @@ class OmrJobManager:
             state.finished_at = time.time()
 
 
-def create_app(work_root: Path | None = None) -> Any:
+def create_app(work_root: Path | None = None) -> FastAPI:
     """Crea la aplicación FastAPI del microservicio `osap-omr`."""
-    from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-    from fastapi.responses import FileResponse, HTMLResponse
-
     root = work_root or Path("output/server_jobs")
     manager = OmrJobManager(root)
     app = FastAPI(title="osap-omr", version="0.1.0")
@@ -249,10 +248,11 @@ def create_app(work_root: Path | None = None) -> Any:
         data = await file.read()
         if not data:
             raise HTTPException(status_code=422, detail="Fichero PDF vacío")
+        pages_clean = (pages or "").strip() or None
         state = manager.submit(
             data,
             file.filename or "score.pdf",
-            pages_spec=pages,
+            pages_spec=pages_clean,
             bars_per_system=bars_per_system,
             extract_lyrics=extract_lyrics,
             visual_verify=visual_verify,
