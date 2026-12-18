@@ -194,7 +194,10 @@ class OmrJobManager:
         diff_html: Path | None = None
         if state.visual_verify and asm.measure_refs:
             diff_html = job_dir / "visual_diff.html"
-            vis = run_visual_verification(assembled_xml, asm.measure_refs, report, diff_html)
+            extra_warns = asm.musical_rules.homophonic_rest_warnings if asm.musical_rules else None
+            vis = run_visual_verification(
+                assembled_xml, asm.measure_refs, report, diff_html, extra_warnings=extra_warns
+            )
             vis_dict = vis.to_dict()
 
         summary: dict[str, Any] = {

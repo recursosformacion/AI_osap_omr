@@ -138,6 +138,41 @@ def _max_shifted_pearson(a: np.ndarray, b: np.ndarray, max_shift: int = 14) -> f
     return best
 
 
+def _dtw_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Similitud elástica [0..1] entre dos perfiles 1D usando Dynamic Time Warping normalizado.
+
+    Tolera diferencias de espaciado horizontal entre editoriales (p. ej. notas apretadas a la izquierda
+    para hacer hueco a otra voz) manteniendo sensibilidad ante notas perdidas o añadidas.
+    """
+    # Submuestrear a 40 puntos para que tarde < 0.5 ms por compás
+    n = 40
+    idx_a = np.linspace(0, len(a) - 1, n).astype(int)
+    idx_b = np.linspace(0, len(b) - 1, n).astype(int)
+    sa = a[idx_a].astype(np.float64)
+    sb = b[idx_b].astype(np.float64)
+    sa_max = float(sa.max())
+    sb_max = float(sb.max())
+    if sa_max < 1e-6 and sb_max < 1e-6:
+        return 1.0
+    if sa_max < 1e-6 or sb_max < 1e-6:
+        return 0.0
+    sa = sa / sa_max
+    sb = sb / sb_max
+
+    inf = float("inf")
+    dp = np.full((n + 1, n + 1), inf, dtype=np.float64)
+    dp[0, 0] = 0.0
+    band = 10  # ventana Sakoe-Chiba (~25% del ancho del compás)
+    for i in range(1, n + 1):
+        j_lo = max(1, i - band)
+        j_hi = min(n, i + band)
+        for j in range(j_lo, j_hi + 1):
+            cost = abs(sa[i - 1] - sb[j - 1])
+            dp[i, j] = cost + min(dp[i - 1, j], dp[i, j - 1], dp[i - 1, j - 1])
+    mean_dist = float(dp[n, n]) / (1.5 * n)
+    return max(0.0, min(1.0, 1.0 - mean_dist * 1.4))
+
+
 def _count_profile_peaks(profile: np.ndarray) -> int:
     """Cuenta picos horizontales (eventos musicales / grupos de notas) en un perfil de tinta suavizado."""
     p_max = float(profile.max())
@@ -162,12 +197,13 @@ def compare_measure_images(
     *,
     is_whole_rest: bool = False,
 ) -> tuple[float, float, float, float, list[str]]:
-    """Calcula `(optical_score, x_corr, sim_2d, ink_sim, hints)` entre el compás original y el renderizado.
+    """Calcula `(optical_score, x_dtw, y_corr, ink_sim, hints)` entre el compás original y el renderizado.
 
-    Robusto frente a diferencias de tipografía entre editoriales y Verovio:
+    Robusto frente a diferencias de tipografía y espaciado horizontal entre editoriales y Verovio:
     - Trata limpiamente los compases de silencio de compás completo.
-    - Compara masas suavizadas (radius=4.5), perfil horizontal tolerante a desplazamiento (±18 px)
-      y número de eventos musicales (picos de tinta).
+    - Usa DTW 1D elástico sobre el perfil horizontal (tolerante a espaciado distinto entre editoriales).
+    - Compara el perfil vertical `y` (distribución de alturas de notas en el pentagrama).
+    - Compara densidad de tinta y conteo de eventos musicales.
     """
     orig_bin = _extract_symbol_mask(orig_img, drop_left_fraction=0.0)
     ren_bin = _extract_symbol_mask(ren_img, drop_left_fraction=0.0)
@@ -191,30 +227,32 @@ def compare_measure_images(
         dtype=np.float32,
     )
 
-    prof_o = orig_blur.mean(axis=0)
-    prof_r = ren_blur.mean(axis=0)
-    x_corr = _max_shifted_pearson(prof_o, prof_r, max_shift=18)
-    sim_2d = _pearson(orig_blur, ren_blur)
+    prof_x_o = orig_blur.mean(axis=0)
+    prof_x_r = ren_blur.mean(axis=0)
+    x_dtw = _dtw_similarity(prof_x_o, prof_x_r)
 
-    peaks_o = _count_profile_peaks(prof_o)
-    peaks_r = _count_profile_peaks(prof_r)
+    # Perfil vertical (alturas de las notas en el pentagrama — independiente del espaciado horizontal)
+    y_corr = max(0.0, _pearson(orig_blur.mean(axis=1), ren_blur.mean(axis=1)))
+
+    peaks_o = _count_profile_peaks(prof_x_o)
+    peaks_r = _count_profile_peaks(prof_x_r)
     if max(peaks_o, peaks_r) == 0:
         event_sim = 1.0
     else:
         diff_peaks = abs(peaks_o - peaks_r)
         event_sim = max(0.0, 1.0 - diff_peaks / max(peaks_o, peaks_r))
-        if diff_peaks >= 2:
+        if diff_peaks >= 3:
             hints.append(
                 f"Posible nota o silencio perdido/añadido (original ~{peaks_o} bloques, generado ~{peaks_r})"
             )
 
     ink_sim = 1.0 - abs(ink_o - ink_r) / max(ink_o, ink_r, 1e-4)
     ink_sim = max(0.0, min(1.0, ink_sim))
-    if ink_sim < 0.45:
+    if ink_sim < 0.40:
         hints.append("Diferencia notable de densidad musical (posibles acordes o notas omitidas)")
 
-    score = 100.0 * (0.40 * max(0.0, x_corr) + 0.30 * event_sim + 0.15 * max(0.0, sim_2d) + 0.15 * ink_sim)
-    return round(score, 1), round(x_corr, 3), round(sim_2d, 3), round(ink_sim, 3), hints
+    score = 100.0 * (0.40 * x_dtw + 0.25 * y_corr + 0.20 * event_sim + 0.15 * ink_sim)
+    return round(score, 1), round(x_dtw, 3), round(y_corr, 3), round(ink_sim, 3), hints
 
 
 def _render_single_measure_verovio(
@@ -225,7 +263,9 @@ def _render_single_measure_verovio(
     active_ts: meter.TimeSignature,
     *,
     strip_lyrics: bool = False,
-    hide_header_symbols: bool = False,
+    hide_clef_key: bool = False,
+    hide_meter: bool = False,
+    hide_dynamics: bool = False,
 ) -> Image.Image:
     """Renderiza un único compás `music21` a imagen PNG usando Verovio + resvg-py."""
     mini_score = stream.Score()
@@ -252,13 +292,16 @@ def _render_single_measure_verovio(
 
     tk.loadData(xml_str)
     svg = tk.renderToSVG(1)
-    if hide_header_symbols:
-        # Ocultar clave, armadura y compás en el SVG para comparar solo las notas/silencios del compás
-        svg = svg.replace(
-            "</defs>",
-            "</defs><style>.clef,.keySig,.meterSig{display:none !important;}</style>",
-            1,
-        )
+    hidden_selectors: list[str] = []
+    if hide_clef_key:
+        hidden_selectors.extend([".clef", ".keySig"])
+    if hide_meter:
+        hidden_selectors.append(".meterSig")
+    if hide_dynamics:
+        hidden_selectors.append(".dynam")
+    if hidden_selectors:
+        css = ",".join(hidden_selectors) + "{display:none !important;}"
+        svg = svg.replace("</defs>", f"</defs><style>{css}</style>", 1)
     png_bytes = resvg_py.svg_to_bytes(svg_string=svg)
     rgba = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
     bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
@@ -402,7 +445,8 @@ def run_visual_verification(
     audit_report: AuditReport,
     out_html: Path,
     *,
-    suspicious_threshold: float = 52.0,
+    extra_warnings: list[tuple[str, int, str]] | None = None,
+    suspicious_threshold: float = 55.0,
 ) -> VisualVerifySummary:
     """Compara ópticamente cada compás del PDF original contra su renderizado Verovio."""
     import verovio
@@ -441,10 +485,13 @@ def run_visual_verification(
                 cur_ts = ts
             measure_lookup[(p_idx, int(m.number))] = (m, cur_clef, cur_ks, cur_ts)
 
-    # Indexar incidencias de auditoría por (part_idx, measure_number)
+    # Indexar incidencias de auditoría por (part_idx, measure_number) y avisos musicales por (part_name, measure_number)
     issues_map: dict[tuple[int, int], list[str]] = {}
     for iss in audit_report.issues:
         issues_map.setdefault((iss.part_index, iss.measure_number), []).append(f"{iss.kind}: {iss.detail}")
+    extra_map: dict[tuple[str, int], list[str]] = {}
+    for pname, m_num, msg in extra_warnings or []:
+        extra_map.setdefault((pname, m_num), []).append(msg)
 
     page_cache: dict[Path, Image.Image] = {}
     results: list[MeasureVisualResult] = []
@@ -469,10 +516,19 @@ def run_visual_verification(
             continue
         orig_crop = page_img.crop((x0, y0, x1, y1))
 
-        # Renderizar para comparación (sin letra ni clave/armadura/compás) y para vista HTML (con letra;
-        # ocultando clave/armadura/compás en compases interiores para igualar el aspecto del PDF original)
+        # Renderizar para comparación (sin letra, dinámicas ni clave/armadura/compás salvo cambio real)
+        # y para vista HTML (mostrando el compás SOLO si hay cambio real de compás en este compás).
+        has_explicit_meter = m_obj.timeSignature is not None
         ren_music = _render_single_measure_verovio(
-            tk, m_obj, cur_clef, cur_ks, cur_ts, strip_lyrics=True, hide_header_symbols=True
+            tk,
+            m_obj,
+            cur_clef,
+            cur_ks,
+            cur_ts,
+            strip_lyrics=True,
+            hide_clef_key=True,
+            hide_meter=not has_explicit_meter,
+            hide_dynamics=True,
         )
         ren_display = _render_single_measure_verovio(
             tk,
@@ -481,7 +537,9 @@ def run_visual_verification(
             cur_ks,
             cur_ts,
             strip_lyrics=False,
-            hide_header_symbols=not ref.is_system_start,
+            hide_clef_key=True,
+            hide_meter=not has_explicit_meter,
+            hide_dynamics=False,
         )
 
         is_whole_rest = len(list(m_obj.recurse().notes)) == 0
@@ -489,11 +547,13 @@ def run_visual_verification(
             orig_crop, ren_music, is_whole_rest=is_whole_rest
         )
         m_issues = issues_map.get((ref.part_index, ref.measure_number), [])
-        # Marcar solo si tiene incidencia rítmica real (no solo salto de octava en teclado) o baja similitud óptica
+        m_extra = extra_map.get((ref.part_name, ref.measure_number), [])
+        hints = [*m_extra, *hints]
+        # Marcar solo si tiene incidencia rítmica real, aviso musical homofónico o baja similitud óptica
         has_rhythm_issue = any(
             iss.startswith(("duration_short", "duration_long", "empty_measure")) for iss in m_issues
         )
-        is_suspicious = (opt_score < suspicious_threshold) or has_rhythm_issue
+        is_suspicious = (opt_score < suspicious_threshold) or has_rhythm_issue or bool(m_extra)
 
         # Para la vista HTML, mostrar algo más de margen inferior en voces para ver también la letra original
         disp_y1 = min(ph, ref.y_bottom + round(ref.line_spacing * 4.2))

@@ -174,7 +174,10 @@ def main() -> int:
     visual_summary_dict: dict[str, object] | None = None
     if not args.no_visual_verify and asm.measure_refs:
         diff_html = args.out / "visual_diff.html"
-        vis = run_visual_verification(assembled_xml, asm.measure_refs, report, diff_html)
+        extra_warns = asm.musical_rules.homophonic_rest_warnings if asm.musical_rules else None
+        vis = run_visual_verification(
+            assembled_xml, asm.measure_refs, report, diff_html, extra_warnings=extra_warns
+        )
         visual_summary_dict = vis.to_dict()
         print(
             f"  verificación óptica (Verovio): {vis.checked_measures} compases | "

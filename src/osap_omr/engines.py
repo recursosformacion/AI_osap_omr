@@ -60,7 +60,7 @@ def run_homr(image_path: Path, out_dir: Path) -> Path:
     process_image, cfg, xargs = _get_homr_runner()
     try:
         process_image(str(work_img), cfg, xargs)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise OmrEngineError(f"homr falló: {exc}") from exc
 
     if expected.is_file():

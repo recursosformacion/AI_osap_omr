@@ -21,6 +21,7 @@ from music21 import clef, converter, key, layout, meter, note, stream
 from osap_omr.layout import StaffCrop
 from osap_omr.lyrics import _fit_bounds_to_measures, attach_lyrics_by_measure, extract_lyrics_by_measure
 from osap_omr.metadata_ocr import ScoreMetadata
+from osap_omr.music_rules import MusicalRuleReport, apply_musical_rules
 
 
 @dataclass
@@ -56,6 +57,7 @@ class AssemblySummary:
     detected_clefs: dict[str, str] = field(default_factory=dict)
     lyrics_attached: int = 0
     measure_refs: list[MeasureVisualRef] = field(default_factory=list)
+    musical_rules: MusicalRuleReport | None = None
 
 
 def _extract_measures_from_xml(xml_path: Path) -> list[stream.Measure]:
@@ -576,6 +578,9 @@ def assemble_score(
     for p in parts:
         score.append(p)
 
+    # Aplicar reglas de conocimiento musical antes de escribir el MusicXML
+    rules_report = apply_musical_rules(score)
+
     out_xml.parent.mkdir(parents=True, exist_ok=True)
     score.write("musicxml", fp=str(out_xml))
     _postprocess_musicxml_layout(
@@ -601,4 +606,5 @@ def assemble_score(
         detected_clefs=clefs_readable,
         lyrics_attached=lyrics_attached,
         measure_refs=measure_refs,
+        musical_rules=rules_report,
     )
