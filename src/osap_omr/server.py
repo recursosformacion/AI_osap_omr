@@ -284,4 +284,27 @@ def create_app(work_root: Path | None = None) -> Any:
             raise HTTPException(status_code=404, detail="Comparación óptica no disponible")
         return HTMLResponse(Path(state.visual_diff_path).read_text(encoding="utf-8"))
 
+    @app.post("/v1/arrange/satb")
+    async def arrange_satb_endpoint(
+        file: Annotated[UploadFile, File(...)],
+        keep_accompaniment: Annotated[bool, Form()] = False,
+    ) -> FileResponse:
+        from osap_omr.arrange_satb import arrange_score_satb
+
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="MusicXML vacío")
+        arr_dir = manager.work_root / f"satb_{uuid.uuid4().hex[:12]}"
+        arr_dir.mkdir(parents=True, exist_ok=True)
+        src_name = Path(file.filename or "score.musicxml").name
+        src_path = arr_dir / src_name
+        src_path.write_bytes(data)
+        out_path = arr_dir / f"{src_path.stem}_SATB.musicxml"
+        arrange_score_satb(src_path, out_path, keep_accompaniment=keep_accompaniment)
+        return FileResponse(
+            str(out_path),
+            media_type="application/vnd.recordare.musicxml+xml",
+            filename=out_path.name,
+        )
+
     return app

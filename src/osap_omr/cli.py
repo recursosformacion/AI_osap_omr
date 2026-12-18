@@ -65,6 +65,15 @@ def main() -> int:
     srv.add_argument("--port", type=int, default=8010, help="Puerto HTTP (por defecto 8010).")
     srv.add_argument("--work-dir", type=Path, default=Path("output/server_jobs"), help="Directorio de trabajo para jobs.")
 
+    arr_cmd = sub.add_parser("arrange-satb", help="Genera un arreglo coral SATB a partir de un MusicXML.")
+    arr_cmd.add_argument("xml", type=Path, help="MusicXML de entrada.")
+    arr_cmd.add_argument("--out", type=Path, required=True, help="Ruta del MusicXML SATB de salida.")
+    arr_cmd.add_argument(
+        "--keep-accompaniment",
+        action="store_true",
+        help="Mantiene el acompañamiento (teclado/órgano) además de las 4 voces SATB.",
+    )
+
     args = parser.parse_args()
     if args.cmd == "serve":
         import uvicorn
@@ -72,6 +81,16 @@ def main() -> int:
         from osap_omr.server import create_app
 
         uvicorn.run(create_app(work_root=args.work_dir), host=args.host, port=args.port)
+        return 0
+    if args.cmd == "arrange-satb":
+        from osap_omr.arrange_satb import arrange_score_satb
+
+        res = arrange_score_satb(args.xml, args.out, keep_accompaniment=args.keep_accompaniment)
+        print(
+            f"SATB ({res.mode}) generado -> {res.out_xml} | "
+            f"tonalidad={res.detected_key} | partes={res.parts_count} | compases={res.measures_count} "
+            f"| paralelas_evitadas={res.parallel_fifths_avoided}"
+        )
         return 0
     if args.cmd != "convert":
         return 1

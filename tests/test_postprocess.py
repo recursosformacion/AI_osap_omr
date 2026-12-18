@@ -234,4 +234,41 @@ def test_music_rules_repairs_phantom_rest_and_homophonic_phrase() -> None:
     assert abs(float(sc.parts[3].getElementsByClass(stream.Measure)[0].highestTime) - 4.0) < 0.01
 
 
+def test_arrange_score_satb_harmonizes_monophonic_melody(tmp_path: Path) -> None:
+    from osap_omr.arrange_satb import arrange_score_satb
+
+    src_xml = tmp_path / "melody.musicxml"
+    sc = stream.Score()
+    p = stream.Part(id="P1")
+    p.partName = "Voz"
+    m1 = stream.Measure(number=1)
+    m1.append(meter.TimeSignature("2/4"))
+    n1 = note.Note("C5", quarterLength=1.0)
+    n1.addLyric("Vos")
+    n2 = note.Note("B4", quarterLength=1.0)
+    n2.addLyric("tre")
+    m1.append([n1, n2])
+    m2 = stream.Measure(number=2)
+    n3 = note.Note("C5", quarterLength=2.0)
+    n3.addLyric("cor")
+    m2.append(n3)
+    p.append([m1, m2])
+    sc.append(p)
+    sc.write("musicxml", fp=str(src_xml))
+
+    out_xml = tmp_path / "satb.musicxml"
+    res = arrange_score_satb(src_xml, out_xml)
+    assert res.mode == "harmonized"
+    assert res.parts_count == 4
+    assert res.measures_count == 2
+
+    parsed = converter.parse(str(out_xml))
+    assert [pt.partName for pt in parsed.parts] == ["Soprano", "Contralto", "Tenor", "Bajo"]
+    # Todas las voces deben haber heredado la letra
+    for pt in parsed.parts:
+        lyrs = [lyr.text for n in pt.recurse().notes for lyr in n.lyrics]
+        assert lyrs == ["Vos", "tre", "cor"]
+
+
+
 
