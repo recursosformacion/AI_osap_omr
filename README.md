@@ -64,4 +64,4 @@ cd d:\Proyectos\AI_OSAP\osap-omr
 
 ## Licencia
 
-Este proyecto se distribuye bajo licencia **GNU General Public License v3.0 (`GPL-3.0-only`)**. Consulta [LICENSE](LICENSE) para más detalles.
+Este proyecto se distribuye bajo licencia **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. Consulta [LICENSE](LICENSE) para más detalles.

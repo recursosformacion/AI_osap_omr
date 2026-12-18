@@ -22,7 +22,7 @@
       "repositoryUrl": {
         "url": "https://github.com/recursosformacion/AI_osap_omr"
       },
-      "licenses": ["spdx:GPL-3.0-only"],
+      "licenses": ["spdx:AGPL-3.0-only"],
       "tags": [
         "music",
         "omr",
