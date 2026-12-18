@@ -178,3 +178,60 @@ def test_compare_measure_images_distinguishes_same_vs_different() -> None:
     assert hints_rest == []
 
 
+def test_music_rules_repairs_phantom_rest_and_homophonic_phrase() -> None:
+    from osap_omr.music_rules import apply_musical_rules
+
+    sc = stream.Score()
+    # 3 voces SAT: Soprano pierde la 1a nota en m1 (Rest 0.75) pero la repite exacta en m2
+    for pname, is_broken in [("Soprano", True), ("Contralto", False), ("Tenor", False)]:
+        p = stream.Part(id=pname)
+        p.partName = pname
+        m1 = stream.Measure(number=1)
+        m1.append(meter.TimeSignature("4/4"))
+        first = note.Rest(quarterLength=0.75) if is_broken else note.Note("G4", quarterLength=0.75)
+        m1.append(
+            [
+                first,
+                note.Note("F#4", quarterLength=0.25),
+                note.Note("G4", quarterLength=0.5),
+                note.Note("B-4", quarterLength=0.5),
+                note.Note("A4", quarterLength=0.5),
+                note.Note("G4", quarterLength=0.5),
+                note.Note("F#4", quarterLength=0.5),
+                note.Note("D4", quarterLength=0.5),
+            ]
+        )
+        m2 = stream.Measure(number=2)
+        m2.append(
+            [
+                note.Note("G4", quarterLength=0.75),
+                note.Note("F#4", quarterLength=0.25),
+                note.Note("G4", quarterLength=0.5),
+                note.Note("B-4", quarterLength=0.5),
+                note.Note("A4", quarterLength=0.5),
+                note.Note("G4", quarterLength=0.5),
+                note.Note("F#4", quarterLength=0.5),
+                note.Note("D4", quarterLength=0.5),
+            ]
+        )
+        p.append([m1, m2])
+        sc.append(p)
+
+    # Voz extra con silencio fantasma Rest(0.2) en un 4/4 (duración 4.2)
+    pno = stream.Part(id="Piano")
+    pno.partName = "Piano (MD)"
+    pm1 = stream.Measure(number=1)
+    pm1.append(meter.TimeSignature("4/4"))
+    pm1.append([note.Rest(1.0), note.Rest(0.2), note.Rest(1.0), note.Note("A4", quarterLength=1.0), note.Note("G4", quarterLength=1.0)])
+    pno.append(pm1)
+    sc.append(pno)
+
+    rep = apply_musical_rules(sc)
+    assert rep.repaired_phrase_rests == 1
+    assert rep.repaired_overfull >= 1
+    sop_m1_first = next(iter(sc.parts[0].getElementsByClass(stream.Measure)[0].notesAndRests))
+    assert isinstance(sop_m1_first, note.Note) and sop_m1_first.nameWithOctave == "G4"
+    assert abs(float(sc.parts[3].getElementsByClass(stream.Measure)[0].highestTime) - 4.0) < 0.01
+
+
+
