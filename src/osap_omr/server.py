@@ -309,6 +309,20 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             filename=Path(state.musicxml_path).name,
         )
 
+    @app.get("/v1/jobs/{job_id}/pdf")
+    def get_pdf(job_id: str) -> FileResponse:
+        state = manager.get(job_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Job no encontrado")
+        pdf_path = manager.work_root / job_id / state.filename
+        if not pdf_path.is_file():
+            raise HTTPException(status_code=404, detail="PDF original no disponible")
+        return FileResponse(
+            str(pdf_path),
+            media_type="application/pdf",
+            filename=state.filename,
+        )
+
     @app.get("/v1/jobs/{job_id}/visual-diff")
     def get_visual_diff(job_id: str) -> HTMLResponse:
         state = manager.get(job_id)
