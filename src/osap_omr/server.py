@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 
@@ -30,6 +30,7 @@ from osap_omr.assembler import StaffOmrResult, assemble_score
 from osap_omr.deep_study import assess_deep_study, render_musicxml_to_pdf, run_deep_study_on_job
 from osap_omr.engines import run_engine_batch
 from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
+from osap_omr.measure_editor import read_measure_events, update_measure_events
 from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
@@ -529,6 +530,53 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             media_type="application/pdf",
             filename=f"{stem}.pdf",
         )
+
+    @app.get("/v1/jobs/{job_id}/measure")
+    def get_measure(
+        job_id: str,
+        part_index: Annotated[int, Query(ge=1)],
+        measure_number: Annotated[int, Query(ge=0)],
+    ) -> dict[str, Any]:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        try:
+            return read_measure_events(Path(state.musicxml_path), part_index, measure_number)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/v1/jobs/{job_id}/measure")
+    def patch_measure(
+        job_id: str,
+        payload: Annotated[dict[str, Any], Body(...)],
+    ) -> dict[str, Any]:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        try:
+            part_index = int(payload["part_index"])
+            measure_number = int(payload["measure_number"])
+            events = payload["events"]
+            if not isinstance(events, list):
+                raise TypeError("events debe ser una lista")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Parámetros inválidos: {exc}") from exc
+
+        job_dir = manager.work_root / job_id
+        stem = Path(state.filename).stem
+        dst_xml = job_dir / f"{stem}_edited.musicxml"
+        try:
+            res = update_measure_events(Path(state.musicxml_path), dst_xml, part_index, measure_number, events)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudo actualizar el compás: {exc}") from exc
+
+        with manager._lock:
+            (job_dir / f"{stem}_rendered.pdf").unlink(missing_ok=True)
+            state.musicxml_path = str(dst_xml)
+            state.edited = True
+        return res
 
     @app.get("/v1/jobs/{job_id}/pdf")
     def get_pdf(job_id: str) -> FileResponse:

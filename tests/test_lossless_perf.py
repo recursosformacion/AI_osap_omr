@@ -181,4 +181,32 @@ def test_put_edited_musicxml_and_render_pdf(tmp_path: Path) -> None:
     assert r_pdf.headers["content-type"].startswith("application/pdf")
     assert r_pdf.content.startswith(b"%PDF-")
 
+    # Leer y editar un compás concreto (GET + PATCH /measure) con re-render Verovio
+    r_m = client.get(f"/v1/jobs/{job_id}/measure", params={"part_index": 1, "measure_number": 1})
+    assert r_m.status_code == 200, r_m.text
+    m_data = r_m.json()
+    assert len(m_data["events"]) == 4
+    assert m_data["events"][0]["pitch"] == "C5"
+
+    r_patch = client.patch(
+        f"/v1/jobs/{job_id}/measure",
+        json={
+            "part_index": 1,
+            "measure_number": 1,
+            "events": [
+                {"kind": "note", "pitch": "D5", "duration_ql": 2.0, "lyric": "Al"},
+                {"kind": "note", "pitch": "F#5", "duration_ql": 2.0, "lyric": "men"},
+            ],
+        },
+    )
+    assert r_patch.status_code == 200, r_patch.text
+    p_data = r_patch.json()
+    assert p_data["rhythm_ok"] is True
+    assert p_data["rendered_b64"]
+
+    # Confirmar que la lectura posterior devuelve la corrección persistida
+    r_m2 = client.get(f"/v1/jobs/{job_id}/measure", params={"part_index": 1, "measure_number": 1})
+    assert [e["pitch"] for e in r_m2.json()["events"]] == ["D5", "F#5"]
+    assert [e["lyric"] for e in r_m2.json()["events"]] == ["Al", "men"]
+
 

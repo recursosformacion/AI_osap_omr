@@ -368,15 +368,20 @@ def _write_visual_diff_html(
             f'<span class="hint">{html.escape(h)}</span>' for h in r.hints
         )
         cards_html.append(
-            f"""<article class="card" data-suspicious="{str(r.suspicious).lower()}" data-part="{html.escape(r.part_name)}" data-score="{r.optical_score}" data-order="{idx}">
+            f"""<article class="card" data-suspicious="{str(r.suspicious).lower()}" data-part="{html.escape(r.part_name)}" data-part-index="{r.part_index}" data-measure="{r.measure_number}" data-score="{r.optical_score}" data-order="{idx}">
   <header>
     <strong>{html.escape(r.part_name)} · Compás {r.measure_number}</strong>
     <span class="badge {badge_cls}">Similitud óptica: {r.optical_score:.1f}%</span>
     <span class="meta">x={r.x_profile_corr:.2f} · 2d={r.sim_2d:.2f} · tinta={r.ink_similarity:.2f}</span>
     {issues_html}
+    <span class="card-actions">
+      <button type="button" class="btn-edit" onclick="toggleEditor(this)">✎ Corregir compás aquí</button>
+      <button type="button" class="btn-muse" onclick="openMuse({r.part_index}, {r.measure_number})">Abrir en MuseEncore ↗</button>
+    </span>
   </header>
   <div class="row"><label>Original (PDF)</label><img src="data:image/png;base64,{r.orig_b64}" alt="Original"></div>
-  <div class="row"><label>Generado (Verovio)</label><img src="data:image/png;base64,{r.rendered_b64}" alt="Generado"></div>
+  <div class="row"><label>Generado (Verovio)</label><img class="rendered-img" src="data:image/png;base64,{r.rendered_b64}" alt="Generado"></div>
+  <div class="editor-box" style="display:none"></div>
 </article>"""
         )
 
@@ -394,11 +399,18 @@ def _write_visual_diff_html(
   h1 {{ margin: 0 0 8px; font-size: 1.4rem; }}
   .stats {{ display: flex; gap: 16px; margin-bottom: 14px; font-size: 0.95rem; }}
   .controls {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px; padding: 10px 14px; background: #fff; border-radius: 8px; border: 1px solid #e5e7eb; }}
-  select, button {{ padding: 6px 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; }}
+  select, button, input {{ padding: 5px 9px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; font-size: 0.85rem; }}
+  button {{ cursor: pointer; }}
   button.active {{ background: #1d4ed8; color: #fff; border-color: #1d4ed8; }}
   .grid {{ display: flex; flex-direction: column; gap: 14px; }}
   .card {{ background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; }}
-  .card header {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }}
+  .card header {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }}
+  .card-actions {{ margin-left: auto; display: none; gap: 6px; align-items: center; }}
+  body.has-api .card-actions {{ display: inline-flex; }}
+  .btn-edit {{ background: #eff6ff; color: #1d4ed8; border-color: #93c5fd; font-weight: 600; }}
+  .btn-edit:hover {{ background: #dbeafe; }}
+  .btn-muse {{ background: #f8fafc; color: #334155; }}
+  .btn-muse:hover {{ border-color: #1d4ed8; color: #1d4ed8; }}
   .badge {{ padding: 2px 8px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; }}
   .badge.ok {{ background: #dcfce7; color: #166534; }}
   .badge.warn {{ background: #fef3c7; color: #92400e; }}
@@ -411,6 +423,16 @@ def _write_visual_diff_html(
   .row {{ margin-bottom: 6px; }}
   .row label {{ display: block; font-size: 0.78rem; color: #6b7280; margin-bottom: 2px; }}
   .row img {{ max-width: 100%; height: auto; max-height: 150px; border: 1px solid #e5e7eb; background: #fff; }}
+  .editor-box {{ margin-top: 10px; padding: 12px; border-radius: 8px; background: #f8fafc; border: 1px solid #bfdbfe; }}
+  .ev-table {{ width: 100%; border-collapse: collapse; margin: 8px 0; }}
+  .ev-table th, .ev-table td {{ text-align: left; padding: 4px 6px; border-bottom: 1px solid #e2e8f0; font-size: 0.82rem; }}
+  .ev-pitch {{ width: 68px; font-family: monospace; text-align: center; }}
+  .ev-lyric {{ width: 110px; }}
+  .ed-bar {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-top: 8px; }}
+  .rhythm-ok {{ color: #166534; font-weight: 600; }}
+  .rhythm-bad {{ color: #991b1b; font-weight: 600; }}
+  .btn-save {{ background: #15803d; color: #fff; border-color: #15803d; font-weight: 600; }}
+  .btn-save:hover {{ background: #166534; }}
 </style>
 </head>
 <body>
@@ -433,7 +455,12 @@ def _write_visual_diff_html(
   <section class="grid" id="grid">
     {"".join(cards_html)}
   </section>
+<!-- OSAP_DIFF_CTX -->
 <script>
+const CTX = window.__OSAP_DIFF_CTX__ || null;
+if (CTX && CTX.apiBase) {{
+  document.body.classList.add('has-api');
+}}
 let onlySusp = {str(suspicious_count > 0).lower()};
 function setFilter(v) {{
   onlySusp = v;
@@ -457,6 +484,152 @@ function apply() {{
   }});
 }}
 setFilter(onlySusp);
+
+const DUR_OPTS = [
+  [4.0, 'Redonda (4)'], [3.0, 'Blanca. (3)'], [2.0, 'Blanca (2)'],
+  [1.5, 'Negra. (1.5)'], [1.0, 'Negra (1)'], [0.75, 'Corchea. (0.75)'],
+  [0.5, 'Corchea (0.5)'], [0.25, 'Semicorchea (0.25)']
+];
+const CHROM = ['C','C#','D','Eb','E','F','F#','G','Ab','A','Bb','B'];
+function shiftPitch(pStr, delta) {{
+  const m = String(pStr || 'C4').trim().match(/^([A-Ga-g])([#b-]?)(\\d)$/);
+  if (!m) return pStr;
+  const map = {{C:0,'C#':1,DB:1,'D-':1,D:2,'D#':3,EB:3,'E-':3,E:4,F:5,'F#':6,GB:6,'G-':6,G:7,'G#':8,AB:8,'A-':8,A:9,'A#':10,BB:10,'B-':10,B:11}};
+  const key = (m[1].toUpperCase() + m[2].toUpperCase());
+  const semi = map[key];
+  if (semi === undefined) return pStr;
+  let midi = (parseInt(m[3], 10) + 1) * 12 + semi + delta;
+  midi = Math.max(24, Math.min(96, midi));
+  return CHROM[midi % 12] + (Math.floor(midi / 12) - 1);
+}}
+function openMuse(partIdx, measureNo) {{
+  if (!CTX || !CTX.museUrl) return;
+  const u = CTX.museUrl + '#part=' + partIdx + '&measure=' + measureNo;
+  window.open(u, '_blank', 'noopener');
+}}
+async function toggleEditor(btn) {{
+  if (!CTX || !CTX.apiBase) return;
+  const card = btn.closest('.card');
+  const box = card.querySelector('.editor-box');
+  if (box.style.display !== 'none') {{
+    box.style.display = 'none';
+    return;
+  }}
+  box.style.display = 'block';
+  box.innerHTML = '<span class="meta">Cargando notas del compás…</span>';
+  const pIdx = parseInt(card.dataset.partIndex, 10);
+  const mNo = parseInt(card.dataset.measure, 10);
+  const qs = 'part_index=' + pIdx + '&measure_number=' + mNo + (CTX.viewToken ? '&vt=' + encodeURIComponent(CTX.viewToken) : '');
+  try {{
+    const res = await fetch(CTX.apiBase + '/measure?' + qs);
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error?.message || json?.detail || 'Error al cargar compás');
+    const data = json.data || json;
+    renderEditor(card, box, data);
+  }} catch (err) {{
+    box.innerHTML = '<span class="rhythm-bad">' + (err.message || err) + '</span>';
+  }}
+}}
+function renderEditor(card, box, data) {{
+  const state = {{ expected: data.expected_ql || 4, ts: data.time_signature || '4/4', events: data.events || [] }};
+  function draw() {{
+    const sum = state.events.reduce((a, e) => a + (parseFloat(e.duration_ql) || 0), 0);
+    const ok = Math.abs(sum - state.expected) <= 0.02;
+    const rows = state.events.map((ev, i) => {{
+      const durHtml = DUR_OPTS.map(([v, lbl]) =>
+        '<option value="' + v + '"' + (Math.abs(v - ev.duration_ql) < 0.01 ? ' selected' : '') + '>' + lbl + '</option>'
+      ).join('') + (DUR_OPTS.some(([v]) => Math.abs(v - ev.duration_ql) < 0.01) ? '' : '<option value="' + ev.duration_ql + '" selected>' + ev.duration_ql + '</option>');
+      const isRest = ev.kind === 'rest';
+      return '<tr>' +
+        '<td>' + (i + 1) + '</td>' +
+        '<td><select data-i="' + i + '" data-f="kind">' +
+          '<option value="note"' + (ev.kind === 'note' ? ' selected' : '') + '>Nota</option>' +
+          '<option value="rest"' + (isRest ? ' selected' : '') + '>Silencio</option>' +
+          (ev.kind === 'chord' ? '<option value="chord" selected>Acorde</option>' : '') +
+        '</select></td>' +
+        '<td>' + (isRest ? '<span class="meta">—</span>' :
+          '<button type="button" data-i="' + i + '" data-shift="-1">▼</button> ' +
+          '<input class="ev-pitch" data-i="' + i + '" data-f="pitch" value="' + (ev.pitch || 'C4') + '"> ' +
+          '<button type="button" data-i="' + i + '" data-shift="1">▲</button>') + '</td>' +
+        '<td><select data-i="' + i + '" data-f="duration_ql">' + durHtml + '</select></td>' +
+        '<td>' + (isRest ? '' : '<input class="ev-lyric" data-i="' + i + '" data-f="lyric" value="' + (ev.lyric || '').replace(/"/g, '&quot;') + '" placeholder="sílaba">') + '</td>' +
+        '<td><button type="button" data-add="' + i + '" title="Añadir después">+</button> <button type="button" data-del="' + i + '" title="Eliminar">×</button></td>' +
+      '</tr>';
+    }}).join('');
+    box.innerHTML =
+      '<div style="font-size:0.84rem;margin-bottom:4px;"><strong>Corrector rápido — ' + data.part_name + ' · Compás ' + data.measure_number + '</strong> (compás ' + state.ts + ')</div>' +
+      '<table class="ev-table"><thead><tr><th>#</th><th>Tipo</th><th>Altura (ej. F#4, Bb4)</th><th>Duración</th><th>Letra</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+      '<div class="ed-bar">' +
+        '<span class="' + (ok ? 'rhythm-ok' : 'rhythm-bad') + '">Duración: ' + sum.toFixed(2) + ' / ' + state.expected.toFixed(2) + ' negras ' + (ok ? '✓' : '⚠') + '</span>' +
+        '<div><button type="button" class="btn-add-end">+ Añadir nota</button> <button type="button" class="btn-save">Guardar corrección y actualizar vista</button></div>' +
+      '</div><div class="ed-msg" style="margin-top:6px;font-size:0.82rem;"></div>';
+
+    box.querySelectorAll('select[data-f], input[data-f]').forEach(el => {{
+      el.addEventListener('change', () => {{
+        const i = parseInt(el.dataset.i, 10);
+        const f = el.dataset.f;
+        if (f === 'duration_ql') state.events[i][f] = parseFloat(el.value);
+        else state.events[i][f] = el.value;
+        if (f === 'kind' && el.value === 'note' && !state.events[i].pitch) state.events[i].pitch = 'C4';
+        draw();
+      }});
+    }});
+    box.querySelectorAll('button[data-shift]').forEach(b => {{
+      b.addEventListener('click', () => {{
+        const i = parseInt(b.dataset.i, 10);
+        state.events[i].pitch = shiftPitch(state.events[i].pitch, parseInt(b.dataset.shift, 10));
+        draw();
+      }});
+    }});
+    box.querySelectorAll('button[data-add]').forEach(b => {{
+      b.addEventListener('click', () => {{
+        const i = parseInt(b.dataset.add, 10);
+        state.events.splice(i + 1, 0, {{ kind: 'note', pitch: state.events[i]?.pitch || 'C4', duration_ql: 0.5, lyric: '' }});
+        draw();
+      }});
+    }});
+    box.querySelectorAll('button[data-del]').forEach(b => {{
+      b.addEventListener('click', () => {{
+        const i = parseInt(b.dataset.del, 10);
+        state.events.splice(i, 1);
+        draw();
+      }});
+    }});
+    box.querySelector('.btn-add-end').addEventListener('click', () => {{
+      state.events.push({{ kind: 'note', pitch: 'C4', duration_ql: 1.0, lyric: '' }});
+      draw();
+    }});
+    box.querySelector('.btn-save').addEventListener('click', async () => {{
+      const msg = box.querySelector('.ed-msg');
+      msg.textContent = 'Guardando y renderizando compás con Verovio…';
+      const qs = CTX.viewToken ? '?vt=' + encodeURIComponent(CTX.viewToken) : '';
+      try {{
+        const res = await fetch(CTX.apiBase + '/measure' + qs, {{
+          method: 'PATCH',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{
+            part_index: parseInt(card.dataset.partIndex, 10),
+            measure_number: parseInt(card.dataset.measure, 10),
+            events: state.events
+          }})
+        }});
+        const json = await res.json();
+        if (!res.ok) throw new Error(json?.error?.message || json?.detail || 'Error al guardar');
+        const out = json.data || json;
+        if (out.rendered_b64) {{
+          card.querySelector('.rendered-img').src = 'data:image/png;base64,' + out.rendered_b64;
+        }}
+        card.dataset.suspicious = 'false';
+        const badge = card.querySelector('.badge');
+        if (badge) {{ badge.className = 'badge ok'; badge.textContent = '✓ Corregido (' + out.actual_ql + '/' + out.expected_ql + ')'; }}
+        msg.innerHTML = '<span class="rhythm-ok">✓ Compás guardado en la partitura. Las descargas (MusicXML, PDF y MuseEncore) ya incluyen este cambio.</span>';
+      }} catch (err) {{
+        msg.innerHTML = '<span class="rhythm-bad">' + (err.message || err) + '</span>';
+      }}
+    }});
+  }}
+  draw();
+}}
 </script>
 </body>
 </html>"""
