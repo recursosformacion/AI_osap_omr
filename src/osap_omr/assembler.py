@@ -68,7 +68,7 @@ class AssemblySummary:
 
 def _extract_measures_from_xml(xml_path: Path) -> list[stream.Measure]:
     """Extrae los compases de la primera (y única) parte de un MusicXML de pentagrama individual."""
-    parsed = converter.parse(str(xml_path))
+    parsed = converter.parse(str(xml_path), forceSource=True)
     parts = list(parsed.parts) if hasattr(parsed, "parts") else [parsed]
     if not parts:
         return []
@@ -340,6 +340,85 @@ def _consensus_slot_clefs(
     return result
 
 
+def _align_measures_to_system_cells(
+    staff_ms: list[stream.Measure],
+    n_measures: int,
+    crop: StaffCrop | None,
+) -> dict[int, stream.Measure]:
+    """Mapea los compases reconocidos por OMR a los índices `0..n_measures-1` del sistema.
+
+    Si OMR devolvió menos compases (`len < n_measures`) porque el inicio del sistema tiene
+    compases completamente en blanco (típico en piano/acompañamiento sin silencio impreso),
+    mide la tinta de símbolos en cada celda del recorte original para alinear los compases
+    con las celdas que realmente contienen notas (evitando desplazar el final del sistema).
+    """
+    if not staff_ms:
+        return {}
+    if len(staff_ms) >= n_measures:
+        return {i: staff_ms[i] for i in range(n_measures)}
+    if crop is None or crop.page_image_path is None or not crop.page_image_path.is_file():
+        return {i: staff_ms[i] for i in range(len(staff_ms))}
+
+    bounds = _fit_bounds_to_measures(crop.measure_bounds_x, n_measures)
+    if len(bounds) != n_measures + 1:
+        return {i: staff_ms[i] for i in range(len(staff_ms))}
+
+    try:
+        import numpy as np
+        from PIL import Image
+
+        img = Image.open(crop.page_image_path).convert("L")
+        arr = np.asarray(img)
+        h, w = arr.shape
+        margin = round(crop.line_spacing * 2.5)
+        y0 = max(0, crop.page_y_top - margin)
+        y1 = min(h, crop.page_y_bottom + margin)
+        if (y1 - y0) < 12:
+            return {i: staff_ms[i] for i in range(len(staff_ms))}
+
+        cell_inks: list[float] = []
+        for idx in range(n_measures):
+            x0 = max(0, bounds[idx] + 6)
+            x1 = min(w, bounds[idx + 1] - 6)
+            if idx == 0:
+                # Saltar clave + armadura al inicio del sistema
+                x0 = min(x1 - 4, x0 + round(crop.line_spacing * 6.0))
+            if x1 <= x0 + 4:
+                cell_inks.append(0.0)
+                continue
+            patch = arr[y0:y1, x0:x1]
+            ink = (patch < 185).astype(np.float32)
+            # Eliminar líneas horizontales del pentagrama (cobertura horizontal > 55%)
+            ink[ink.mean(axis=1) > 0.55, :] = 0.0
+            cell_inks.append(float(ink.mean()))
+
+        # Detectar celdas iniciales en blanco por umbral relativo respecto a las celdas con notas
+        # (tolera ligera inclinación del escáner donde las líneas de pentagrama dejan ~0.01 de residuo)
+        max_ink = max(cell_inks) if cell_inks else 0.0
+        blank_thr = max(0.003, max_ink * 0.35)
+        inked_thr = max(0.015, max_ink * 0.50)
+        leading_blanks = 0
+        for val in cell_inks:
+            if val < blank_thr:
+                leading_blanks += 1
+            else:
+                break
+        if max_ink >= 0.025 and leading_blanks > 0 and any(v >= inked_thr for v in cell_inks[leading_blanks:]):
+            # Alinear los compases con notas a partir de `leading_blanks` (o emparejados a celdas con tinta)
+            non_empty_ms = [
+                m for m in staff_ms if any(not isinstance(el, note.Rest) for el in m.notesAndRests)
+            ]
+            inked_cells = [i for i, v in enumerate(cell_inks) if v >= inked_thr]
+            if non_empty_ms and len(non_empty_ms) == len(inked_cells):
+                return dict(zip(inked_cells, non_empty_ms, strict=True))
+            shift = min(leading_blanks, n_measures - len(staff_ms))
+            return {shift + i: m for i, m in enumerate(staff_ms) if shift + i < n_measures}
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+    return {i: staff_ms[i] for i in range(len(staff_ms))}
+
+
 def _make_rest_measure(number: int, bar_ql: float, *, include_ts: meter.TimeSignature | None = None) -> stream.Measure:
     m = stream.Measure(number=number)
     if include_ts is not None:
@@ -462,11 +541,20 @@ def assemble_score(
         sys_ts = _consensus_time_signature(raw_measures)
         ts_changed = False
         if sys_ts is not None:
-            if sys_idx == 0 or sys_ts.ratioString != last_ts.ratioString:
-                ts_changed = True
-                if not seen_ts or seen_ts[-1] != sys_ts.ratioString:
-                    seen_ts.append(sys_ts.ratioString)
-            last_ts = sys_ts
+            # Evitar falsos cambios de compás en sistemas > 0 cuando `homr` adivina 3/4 o 4/4
+            # sobre un compás compuesto de idéntica duración (ej. 6/8 -> 3/4 = 3.0 negras)
+            is_spurious_compound_flip = (
+                sys_idx > 0
+                and last_ts.ratioString in ("6/8", "9/8", "12/8")
+                and sys_ts.ratioString in ("3/4", "4/4", "2/4")
+                and abs(float(sys_ts.barDuration.quarterLength) - float(last_ts.barDuration.quarterLength)) < 0.01
+            )
+            if not is_spurious_compound_flip:
+                if sys_idx == 0 or sys_ts.ratioString != last_ts.ratioString:
+                    ts_changed = True
+                    if not seen_ts or seen_ts[-1] != sys_ts.ratioString:
+                        seen_ts.append(sys_ts.ratioString)
+                last_ts = sys_ts
         bar_ql = float(last_ts.barDuration.quarterLength)
 
         # Cambio de armadura por sistema (para suites multimovimiento) si hay consenso sólido (>= 50% y >= 2 votos)
@@ -515,10 +603,15 @@ def assemble_score(
                 shown_measures_by_part.setdefault(slot, set()).add(current_measure_no)
                 was_hidden[slot] = False
             sys_built_measures: list[stream.Measure] = []
+            aligned_ms = (
+                _align_measures_to_system_cells(entry[1], n_measures, entry[0].crop)
+                if entry is not None
+                else {}
+            )
             for m_offset in range(n_measures):
                 m_num = current_measure_no + m_offset
-                if entry is not None and m_offset < len(entry[1]):
-                    m_copy = deepcopy(entry[1][m_offset])
+                if entry is not None and m_offset in aligned_ms:
+                    m_copy = deepcopy(aligned_ms[m_offset])
                     m_copy.number = m_num
                     if m_offset == 0:
                         # Limpiar claves/armaduras/compases redundantes emitidos por homr al inicio del sistema

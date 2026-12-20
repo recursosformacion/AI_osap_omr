@@ -41,7 +41,7 @@ def audit_musicxml(
     max_leap_semitones: int = 14,
 ) -> AuditReport:
     """Audita cada compás de cada parte en un MusicXML y opcionalmente guarda versión anotada."""
-    score = converter.parse(str(xml_path))
+    score = converter.parse(str(xml_path), forceSource=True)
     parts = list(score.parts) if hasattr(score, "parts") else [score]
 
     total_measures = 0

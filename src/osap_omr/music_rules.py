@@ -108,9 +108,23 @@ def _clean_phantom_rests_and_tuplets(score: stream.Score) -> tuple[int, int, int
 
     for part in score.parts:
         cur_bar_ql = 4.0
+        cur_ts_ratio = "4/4"
         for m in part.getElementsByClass(stream.Measure):
             if m.timeSignature is not None:
                 cur_bar_ql = float(m.timeSignature.barDuration.quarterLength)
+                cur_ts_ratio = str(m.timeSignature.ratioString)
+
+            # Regla 0: silencio de compás completo (redonda = 4.0) en compases distintos de 4/4 (ej. 6/8 = 3.0)
+            for container in _iter_containers(m):
+                c_els = list(container.notesAndRests)
+                if (
+                    len(c_els) == 1
+                    and isinstance(c_els[0], note.Rest)
+                    and abs(float(c_els[0].duration.quarterLength) - 4.0) <= 0.02
+                    and abs(cur_bar_ql - 4.0) > 0.02
+                ):
+                    c_els[0].duration = duration.Duration(cur_bar_ql)
+                    repaired_overfull += 1
 
             # Regla A: en compás polifónico, si Voice 1 empieza con una redonda (== bar_ql)
             # seguida de notas en offset >= bar_ql, mover esa cola a Voice 2 (pasaje paralelo).
@@ -151,9 +165,42 @@ def _clean_phantom_rests_and_tuplets(score: stream.Score) -> tuple[int, int, int
                                 cur_off += tup_ql
                             repaired_polyphony += 1
 
-            # Reglas B, C y D sobre cada voz/compás desbordado
+            # Reglas B, C y D sobre cada voz/compás desbordado o con dosillo perdido en 6/8
             for container in _iter_containers(m):
                 actual_ql = float(container.highestTime)
+                # Regla D (6/8): si falta exactamente 0.50 negra (2.50 en vez de 3.00) y hay un par de
+                # corcheas (0.5 + 0.5) alineado en un pulso de 1.50, restaurar el dosillo (2:3 corcheas).
+                if cur_ts_ratio == "6/8" and abs(actual_ql - 2.5) <= 0.02:
+                    d_els = list(container.notesAndRests)
+                    # Caso 1: los dos últimos elementos son dos corcheas empezando en offset 1.50
+                    if (
+                        len(d_els) >= 2
+                        and abs(float(d_els[-2].offset) - 1.5) <= 0.02
+                        and abs(float(d_els[-2].duration.quarterLength) - 0.5) <= 0.01
+                        and abs(float(d_els[-1].duration.quarterLength) - 0.5) <= 0.01
+                    ):
+                        for pair_el in (d_els[-2], d_els[-1]):
+                            d_tup = duration.Duration(0.5)
+                            d_tup.appendTuplet(duration.Tuplet(2, 3, "eighth"))
+                            pair_el.duration = d_tup
+                        _repack_offsets(container)
+                        repaired_tuplets += 1
+                        continue
+                    # Caso 2: los dos primeros elementos son dos corcheas seguidas de 1.50 negras
+                    if (
+                        len(d_els) >= 2
+                        and abs(float(d_els[0].offset)) <= 0.02
+                        and abs(float(d_els[0].duration.quarterLength) - 0.5) <= 0.01
+                        and abs(float(d_els[1].duration.quarterLength) - 0.5) <= 0.01
+                    ):
+                        for pair_el in (d_els[0], d_els[1]):
+                            d_tup = duration.Duration(0.5)
+                            d_tup.appendTuplet(duration.Tuplet(2, 3, "eighth"))
+                            pair_el.duration = d_tup
+                        _repack_offsets(container)
+                        repaired_tuplets += 1
+                        continue
+
                 excess = actual_ql - cur_bar_ql
                 if excess <= 0.02:
                     continue

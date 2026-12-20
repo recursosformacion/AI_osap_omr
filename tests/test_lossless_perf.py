@@ -108,3 +108,31 @@ def test_server_sha256_cache_hit_skips_omr(tmp_path: Path) -> None:
     assert final.summary is not None
     assert final.summary["total_notes"] == 42
     assert final.musicxml_path and Path(final.musicxml_path).is_file()
+
+
+def test_music_rules_68_whole_rest_and_duplet() -> None:
+    from music21 import meter, note, stream
+
+    from osap_omr.music_rules import apply_musical_rules
+
+    sc = stream.Score()
+    p = stream.Part(id="P1")
+    # Compás 1: 6/8 con silencio de redonda (4.0) -> debe normalizarse a 3.0
+    m1 = stream.Measure(number=1)
+    m1.insert(0, meter.TimeSignature("6/8"))
+    m1.append(note.Rest(quarterLength=4.0))
+    p.append(m1)
+    # Compás 2: 6/8 con negra con puntillo (1.5) + dos corcheas (0.5 + 0.5 = 2.5) -> dosillo 2:3 (3.0)
+    m2 = stream.Measure(number=2)
+    m2.append(note.Note("D5", quarterLength=1.5))
+    m2.append(note.Note("D5", quarterLength=0.5))
+    m2.append(note.Note("C5", quarterLength=0.5))
+    p.append(m2)
+    sc.append(p)
+
+    rep = apply_musical_rules(sc)
+    assert rep.repaired_overfull == 1
+    assert rep.repaired_tuplets == 1
+    assert abs(float(m1.highestTime) - 3.0) < 0.01
+    assert abs(float(m2.highestTime) - 3.0) < 0.01
+

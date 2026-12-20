@@ -71,7 +71,7 @@ class JobState:
         }
 
 
-_CACHE_VERSION = "v1"
+_CACHE_VERSION = "v2"
 
 
 def _compute_cache_key(
