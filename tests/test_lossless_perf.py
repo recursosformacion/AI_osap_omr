@@ -1,0 +1,110 @@
+"""Tests de optimizaciones lossless (caché SHA-256, texto PDF vectorial, workers OMR)."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pymupdf
+from PIL import Image
+
+from osap_omr.engines import default_omr_workers
+from osap_omr.layout import StaffCrop
+from osap_omr.lyrics import extract_lyrics_by_measure, extract_pdf_page_words
+from osap_omr.server import OmrJobManager, _compute_cache_key
+
+
+def test_compute_cache_key_changes_with_params() -> None:
+    pdf = b"%PDF-1.4\nsample\n%%EOF"
+    k1 = _compute_cache_key(pdf, pages_spec=None, bars_per_system=0, extract_lyrics=True, visual_verify=True)
+    k2 = _compute_cache_key(pdf, pages_spec=None, bars_per_system=0, extract_lyrics=True, visual_verify=True)
+    k3 = _compute_cache_key(pdf, pages_spec="1-2", bars_per_system=0, extract_lyrics=True, visual_verify=True)
+    k4 = _compute_cache_key(pdf, pages_spec=None, bars_per_system=4, extract_lyrics=True, visual_verify=True)
+    k5 = _compute_cache_key(pdf, pages_spec=None, bars_per_system=0, extract_lyrics=False, visual_verify=True)
+    assert k1 == k2
+    assert len({k1, k3, k4, k5}) == 4
+
+
+def test_default_omr_workers_respects_env(monkeypatch) -> None:
+    monkeypatch.setenv("OSAP_OMR_WORKERS", "2")
+    assert default_omr_workers() == 2
+    monkeypatch.setenv("OSAP_OMR_WORKERS", "99")
+    assert default_omr_workers() == 8
+    monkeypatch.setenv("OSAP_OMR_WORKERS", "0")
+    assert default_omr_workers() == 1
+
+
+def test_extract_pdf_page_words_and_vector_lyrics(tmp_path: Path) -> None:
+    # Crear un PDF vectorial mínimo con letras en coordenadas conocidas
+    pdf_path = tmp_path / "vector_score.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=800)
+    # A 300 DPI, 1 pt = 300/72 = 4.1667 px. Insertar letra alrededor de y=200 pt (~833 px)
+    page.insert_text((100, 200), "Al-le-lu-ia", fontsize=12)
+    page.insert_text((300, 200), "A-men", fontsize=12)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    words = extract_pdf_page_words(pdf_path, 1, dpi=300)
+    assert len(words) >= 2
+    texts = [w[4] for w in words]
+    assert "Al-le-lu-ia" in texts
+    assert "A-men" in texts
+
+    # Crear una imagen dummy de página para StaffCrop y verificar que NO llama a RapidOCR
+    dummy_img = tmp_path / "page_001.png"
+    Image.new("L", (2500, 3300), 255).save(dummy_img)
+    crop = StaffCrop(
+        system_index=0,
+        staff_index=0,
+        crop_path=dummy_img,
+        staff_y_top=600,
+        staff_y_bottom=760,
+        staff_x_left=300,
+        staff_x_right=1800,
+        line_spacing=18.0,
+        page_image_path=dummy_img,
+        page_y_top=600,
+        page_y_bottom=760,
+        lyric_y0=760,
+        lyric_y1=920,
+        measure_bounds_x=[300, 1000, 1800],
+    )
+    with patch("osap_omr.lyrics._get_ocr", side_effect=AssertionError("No debe invocar RapidOCR en PDF vectorial")):
+        by_m = extract_lyrics_by_measure(crop, expected_measures=2, pdf_words=words)
+
+    assert 0 in by_m and 1 in by_m
+    assert [t.text for t in by_m[0]] == ["Al", "le", "lu", "ia"]
+    assert [t.text for t in by_m[1]] == ["A", "men"]
+
+
+def test_server_sha256_cache_hit_skips_omr(tmp_path: Path) -> None:
+    mgr = OmrJobManager(tmp_path / "jobs")
+    pdf_bytes = b"%PDF-1.4\ncached-score\n%%EOF"
+    cache_key = _compute_cache_key(
+        pdf_bytes, pages_spec=None, bars_per_system=0, extract_lyrics=True, visual_verify=True
+    )
+    cache_dir = (tmp_path / "jobs" / "_cache" / cache_key)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "assembled.musicxml").write_text("<score-partwise/>", encoding="utf-8")
+    (cache_dir / "audit_report.json").write_text(
+        json.dumps({"total_notes": 42, "rhythm_accuracy_pct": 100.0}),
+        encoding="utf-8",
+    )
+
+    with patch("osap_omr.server.prepare_pdf_pages", side_effect=AssertionError("No debe re-procesar en cache hit")):
+        st = mgr.submit(pdf_bytes, "cached.pdf")
+        for _ in range(50):
+            cur = mgr.get(st.job_id)
+            if cur and cur.status == "ready":
+                break
+            time.sleep(0.05)
+
+    final = mgr.get(st.job_id)
+    assert final is not None
+    assert final.status == "ready"
+    assert final.summary is not None
+    assert final.summary["total_notes"] == 42
+    assert final.musicxml_path and Path(final.musicxml_path).is_file()

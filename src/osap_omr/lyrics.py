@@ -69,7 +69,16 @@ _NON_LYRIC_TOKENS = frozenset(
     }
 )
 
-_OCR_SINGLETON: Any = None
+_OCR_LOCAL = None
+
+
+def _get_ocr_local() -> Any:
+    global _OCR_LOCAL
+    if _OCR_LOCAL is None:
+        import threading
+
+        _OCR_LOCAL = threading.local()
+    return _OCR_LOCAL
 
 
 @dataclass
@@ -81,12 +90,23 @@ class LyricToken:
 
 
 def _get_ocr() -> Any:
-    global _OCR_SINGLETON
-    if _OCR_SINGLETON is None:
+    """Instancia RapidOCR thread-local con det_limit_type='max' (evita reescalar franjas 3x)."""
+    local = _get_ocr_local()
+    inst = getattr(local, "ocr", None)
+    if inst is None:
+        import os
+
         from rapidocr_onnxruntime import RapidOCR
 
-        _OCR_SINGLETON = RapidOCR()
-    return _OCR_SINGLETON
+        cores = os.cpu_count() or 2
+        threads = 2 if cores >= 4 else 1
+        inst = RapidOCR(
+            det_limit_type="max",
+            det_limit_side_len=2048,
+            intra_op_num_threads=threads,
+        )
+        local.ocr = inst
+    return inst
 
 
 def _is_non_lyric(text: str) -> bool:
@@ -228,12 +248,62 @@ def extract_lyrics_by_measure(
     *,
     expected_measures: int | None = None,
     min_score: float = 0.55,
+    page_img_cache: dict[str, Image.Image] | None = None,
+    pdf_words: list[tuple[float, float, float, float, str]] | None = None,
 ) -> dict[int, list[LyricToken]]:
-    """Extrae sílabas compás a compás desde la imagen de página completa (sin mutilar letras)."""
+    """Extrae sílabas compás a compás desde capa de texto PDF (si existe) o RapidOCR."""
     if crop.page_image_path is None or not crop.page_image_path.is_file() or len(crop.measure_bounds_x) < 2:
         return {}
 
-    img = Image.open(crop.page_image_path).convert("L")
+    bounds = _fit_bounds_to_measures(crop.measure_bounds_x, expected_measures)
+    n_measures = len(bounds) - 1
+    raw_boxes: list[tuple[int, float, float, float, float, str]] = []
+
+    # Camino rápido sin pérdida para PDFs digitales/vectoriales (MuseScore/Sibelius/Finale):
+    # 0 errores OCR y <5ms por pentagrama.
+    if pdf_words:
+        strip_x0_f = float(bounds[0] + 2)
+        strip_x1_f = float(bounds[-1] - 2)
+        for wx0, wy0, wx1, wy1, word in pdf_words:
+            yc = (wy0 + wy1) / 2.0
+            if yc < crop.lyric_y0 or yc > crop.lyric_y1:
+                continue
+            x_mid = (wx0 + wx1) / 2.0
+            if x_mid < strip_x0_f or x_mid > strip_x1_f:
+                continue
+            w_tok = word.strip()
+            if not w_tok or _is_non_lyric(w_tok):
+                continue
+            m_idx = n_measures - 1
+            for idx in range(n_measures):
+                if x_mid < bounds[idx + 1]:
+                    m_idx = idx
+                    break
+            m_x0 = float(bounds[m_idx])
+            m_x1 = float(bounds[m_idx + 1])
+            cell_w = max(1.0, m_x1 - m_x0)
+            bx0 = max(0.0, wx0 - m_x0)
+            bx1 = min(cell_w, wx1 - m_x0)
+            raw_boxes.append((m_idx, bx0, bx1, cell_w, yc - crop.lyric_y0, w_tok))
+        if raw_boxes:
+            line_gap = max(14.0, crop.line_spacing * 1.15)
+            assigned = _assign_verses_by_y(raw_boxes, line_gap)
+            by_measure: dict[int, list[LyricToken]] = {}
+            for m_idx, verse, bx0, bx1, cell_w, text in assigned:
+                for tok in _split_box_into_syllables(text, bx0, bx1, cell_w):
+                    tok.verse = verse
+                    by_measure.setdefault(m_idx, []).append(tok)
+            for tokens in by_measure.values():
+                tokens.sort(key=lambda t: (t.verse, t.x_rel))
+            return by_measure
+
+    cache_key = str(crop.page_image_path)
+    if page_img_cache is not None and cache_key in page_img_cache:
+        img = page_img_cache[cache_key]
+    else:
+        img = Image.open(crop.page_image_path).convert("L")
+        if page_img_cache is not None:
+            page_img_cache[cache_key] = img
     w, h = img.size
     y0 = max(0, min(h, crop.lyric_y0))
     y1 = max(0, min(h, crop.lyric_y1))
@@ -241,44 +311,66 @@ def extract_lyrics_by_measure(
         return {}
 
     ocr = _get_ocr()
-    bounds = _fit_bounds_to_measures(crop.measure_bounds_x, expected_measures)
-    raw_boxes: list[tuple[int, float, float, float, float, str]] = []
-    pad = 20
+    pad = 16
 
-    for m_idx in range(len(bounds) - 1):
-        x0 = max(0, bounds[m_idx] + 4)
-        x1 = min(w, bounds[m_idx + 1] - 4)
-        if (x1 - x0) < 20:
-            continue
+    # 1 sola pasada de RapidOCR sobre la franja completa del pentagrama (a resolución nativa 300 DPI).
+    strip_x0 = max(0, bounds[0] + 2)
+    strip_x1 = min(w, bounds[-1] - 2)
+    if (strip_x1 - strip_x0) < 20:
+        return {}
 
-        cell_gray = img.crop((x0, y0, x1, y1))
-        ink_ratio = float((np.asarray(cell_gray) < 185).mean())
-        if ink_ratio < 0.002:
-            continue
+    strip_gray = img.crop((strip_x0, y0, strip_x1, y1))
+    if float((np.asarray(strip_gray) < 185).mean()) < 0.0015:
+        return {}
 
-        cell_rgb = cell_gray.convert("RGB")
-        scale = 1.6
-        cell_up = cell_rgb.resize(
-            (max(1, round(cell_rgb.width * scale)), max(1, round(cell_rgb.height * scale))),
+    strip_rgb = strip_gray.convert("RGB")
+    # A 300 DPI el texto ya tiene 25-45 px de altura; solo reescalar si la franja es muy pequeña (<80px)
+    scale = 1.4 if strip_rgb.height < 80 else 1.0
+    if scale != 1.0:
+        strip_up = strip_rgb.resize(
+            (max(1, round(strip_rgb.width * scale)), max(1, round(strip_rgb.height * scale))),
             Image.Resampling.LANCZOS,
         )
-        canvas = Image.new("RGB", (cell_up.width + 2 * pad, cell_up.height + 2 * pad), (255, 255, 255))
-        canvas.paste(cell_up, (pad, pad))
+    else:
+        strip_up = strip_rgb
+    canvas = Image.new("RGB", (strip_up.width + 2 * pad, strip_up.height + 2 * pad), (255, 255, 255))
+    canvas.paste(strip_up, (pad, pad))
 
-        result, _ = ocr(np.asarray(canvas), use_cls=False)
-        if not result:
+    result, _ = ocr(np.asarray(canvas), use_cls=False)
+    if not result:
+        return {}
+
+    for box, text, score in result:
+        if float(score) < min_score or not text or _is_non_lyric(str(text)):
             continue
+        xs = [(float(pt[0]) - pad) / scale + strip_x0 for pt in box]
+        ys = [(float(pt[1]) - pad) / scale for pt in box]
+        abs_x0 = max(float(strip_x0), min(xs))
+        abs_x1 = min(float(strip_x1), max(xs))
+        yc = sum(ys) / len(ys)
 
-        cell_w = float(x1 - x0)
-        for box, text, score in result:
-            if float(score) < min_score or not text or _is_non_lyric(str(text)):
+        # Si la caja cruza una barra de compás, repartir cada palabra/sílaba según su X proporcional
+        raw_text = str(text).strip()
+        box_span = max(1.0, abs_x1 - abs_x0)
+        total_len = max(1, len(raw_text))
+        for m_word in re.finditer(r"\S+", raw_text):
+            w_tok = m_word.group(0)
+            if _is_non_lyric(w_tok):
                 continue
-            xs = [(float(pt[0]) - pad) / scale for pt in box]
-            ys = [(float(pt[1]) - pad) / scale for pt in box]
-            bx0 = max(0.0, min(xs))
-            bx1 = min(cell_w, max(xs))
-            yc = sum(ys) / len(ys)
-            raw_boxes.append((m_idx, bx0, bx1, cell_w, yc, str(text)))
+            wx0 = abs_x0 + (m_word.start() / total_len) * box_span
+            wx1 = abs_x0 + (m_word.end() / total_len) * box_span
+            x_mid = (wx0 + wx1) / 2.0
+            m_idx = n_measures - 1
+            for idx in range(n_measures):
+                if x_mid < bounds[idx + 1]:
+                    m_idx = idx
+                    break
+            m_x0 = float(bounds[m_idx])
+            m_x1 = float(bounds[m_idx + 1])
+            cell_w = max(1.0, m_x1 - m_x0)
+            bx0 = max(0.0, wx0 - m_x0)
+            bx1 = min(cell_w, wx1 - m_x0)
+            raw_boxes.append((m_idx, bx0, bx1, cell_w, yc, w_tok))
 
     if not raw_boxes:
         return {}
@@ -286,7 +378,7 @@ def extract_lyrics_by_measure(
     line_gap = max(14.0, crop.line_spacing * 1.15)
     assigned = _assign_verses_by_y(raw_boxes, line_gap)
 
-    by_measure: dict[int, list[LyricToken]] = {}
+    by_measure = {}
     for m_idx, verse, bx0, bx1, cell_w, text in assigned:
         for tok in _split_box_into_syllables(text, bx0, bx1, cell_w):
             tok.verse = verse
@@ -295,6 +387,73 @@ def extract_lyrics_by_measure(
     for tokens in by_measure.values():
         tokens.sort(key=lambda t: (t.verse, t.x_rel))
     return by_measure
+
+
+def extract_pdf_page_words(
+    pdf_path: Any,
+    page_number: int,
+    *,
+    dpi: int = 300,
+) -> list[tuple[float, float, float, float, str]]:
+    """Extrae palabras vectoriales de una página PDF en coordenadas de píxel a `dpi` (vacío si es escaneado)."""
+    try:
+        import pymupdf
+
+        doc = pymupdf.open(str(pdf_path))
+        try:
+            if page_number < 1 or page_number > len(doc):
+                return []
+            page = doc[page_number - 1]
+            scale = dpi / 72.0
+            words = page.get_text("words")
+            return [
+                (float(w[0]) * scale, float(w[1]) * scale, float(w[2]) * scale, float(w[3]) * scale, str(w[4]))
+                for w in words
+                if str(w[4]).strip()
+            ]
+        finally:
+            doc.close()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def extract_lyrics_batch(
+    items: list[tuple[StaffCrop, int | None, list[tuple[float, float, float, float, str]] | None]],
+    *,
+    min_score: float = 0.55,
+    max_workers: int | None = None,
+) -> list[dict[int, list[LyricToken]]]:
+    """Extrae letras para múltiples pentagramas vocales en paralelo (ONNX Runtime libera el GIL)."""
+    if not items:
+        return []
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Pre-cargar imágenes de página una sola vez (evita lecturas PNG repetidas)
+    page_cache: dict[str, Image.Image] = {}
+    for crop, _exp, _pw in items:
+        if crop.page_image_path is not None and crop.page_image_path.is_file():
+            key = str(crop.page_image_path)
+            if key not in page_cache:
+                page_cache[key] = Image.open(crop.page_image_path).convert("L")
+
+    workers = max_workers or max(1, min(3, (os.cpu_count() or 2) // 2))
+    if workers <= 1 or len(items) <= 1:
+        return [
+            extract_lyrics_by_measure(
+                crop, expected_measures=exp, min_score=min_score, page_img_cache=page_cache, pdf_words=pw
+            )
+            for crop, exp, pw in items
+        ]
+
+    def _run_one(arg: tuple[StaffCrop, int | None, list[tuple[float, float, float, float, str]] | None]) -> dict[int, list[LyricToken]]:
+        crop, exp, pw = arg
+        return extract_lyrics_by_measure(
+            crop, expected_measures=exp, min_score=min_score, page_img_cache=page_cache, pdf_words=pw
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_run_one, items))
 
 
 def _collect_singable_notes(

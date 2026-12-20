@@ -34,12 +34,15 @@ def extract_score_metadata(
     w, h = img.size
     header_h = min(h, max(80, first_staff_y_top - 12))
     header = img.crop((0, 0, w, header_h))
-    # Escalar 1.5x mejora notablemente la preservación de espacios en tipografía editorial de cabecera
-    scale = 1.5
-    header_up = header.resize(
-        (max(1, round(header.width * scale)), max(1, round(header.height * scale))),
-        Image.Resampling.LANCZOS,
-    )
+    # A 300 DPI la cabecera ya tiene resolución alta; solo escalar si es pequeña (<1400px de ancho)
+    scale = 1.5 if w < 1400 else 1.0
+    if scale != 1.0:
+        header_up = header.resize(
+            (max(1, round(header.width * scale)), max(1, round(header.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    else:
+        header_up = header
 
     ocr = _get_ocr()
     result, _ = ocr(np.asarray(header_up), use_cls=False)

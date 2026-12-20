@@ -19,7 +19,13 @@ from xml.etree import ElementTree as ET
 from music21 import clef, converter, key, layout, meter, note, stream
 
 from osap_omr.layout import StaffCrop
-from osap_omr.lyrics import _fit_bounds_to_measures, attach_lyrics_by_measure, extract_lyrics_by_measure
+from osap_omr.lyrics import (
+    LyricToken,
+    _fit_bounds_to_measures,
+    attach_lyrics_by_measure,
+    extract_lyrics_batch,
+    extract_pdf_page_words,
+)
 from osap_omr.metadata_ocr import ScoreMetadata
 from osap_omr.music_rules import MusicalRuleReport, apply_musical_rules
 
@@ -352,6 +358,8 @@ def assemble_score(
     key_override: str | None = None,
     extract_lyrics: bool = True,
     bars_per_system: int = 0,
+    pdf_path: Path | None = None,
+    pdf_dpi: int = 300,
 ) -> AssemblySummary:
     """Ensambla todos los pentagramas procesados en un único MusicXML alineado con consenso Fase 2."""
     grouped: dict[tuple[int, int], list[StaffOmrResult]] = {}
@@ -417,6 +425,34 @@ def assemble_score(
     hidden_measures_by_part: dict[int, set[int]] = {}
     shown_measures_by_part: dict[int, set[int]] = {}
     was_hidden: dict[int, bool] = dict.fromkeys(range(max_staves), False)
+
+    # Extraer todas las letras vocales en paralelo (y desde capa vectorial PDF si existe)
+    lyrics_by_key: dict[tuple[int, int], dict[int, list[LyricToken]]] = {}
+    if extract_lyrics:
+        pdf_words_cache: dict[int, list[tuple[float, float, float, float, str]]] = {}
+        lyric_keys: list[tuple[int, int]] = []
+        lyric_tasks: list[tuple[StaffCrop, int | None, list[tuple[float, float, float, float, str]] | None]] = []
+        for sys_idx, (sys_items, slots, raw_measures) in enumerate(system_payloads):
+            n_m = _dominant_measure_count(raw_measures)
+            if n_m == 0:
+                continue
+            for i, slot in enumerate(slots):
+                item = sys_items[i]
+                if item.crop is not None and _is_vocal_slot(slot, max_staves):
+                    pw: list[tuple[float, float, float, float, str]] | None = None
+                    if pdf_path is not None and pdf_path.is_file():
+                        if item.page_number not in pdf_words_cache:
+                            pdf_words_cache[item.page_number] = extract_pdf_page_words(
+                                pdf_path, item.page_number, dpi=pdf_dpi
+                            )
+                        pw = pdf_words_cache[item.page_number] or None
+                    lyric_keys.append((sys_idx, slot))
+                    lyric_tasks.append((item.crop, n_m, pw))
+        if lyric_tasks:
+            batch_lyrics = extract_lyrics_batch(lyric_tasks)
+            for k, toks in zip(lyric_keys, batch_lyrics, strict=True):
+                if toks:
+                    lyrics_by_key[k] = toks
 
     for sys_idx, (sys_items, slots, raw_measures) in enumerate(system_payloads):
         n_measures = _dominant_measure_count(raw_measures)
@@ -520,8 +556,8 @@ def assemble_score(
                     sys_built_measures.append(rest_m)
 
             # Inyectar letra OCR compás a compás en partes vocales que tengan recorte de página
-            if extract_lyrics and entry is not None and entry[0].crop is not None and _is_vocal_slot(slot, max_staves):
-                tokens_by_m = extract_lyrics_by_measure(entry[0].crop, expected_measures=n_measures)
+            if extract_lyrics:
+                tokens_by_m = lyrics_by_key.get((sys_idx, slot))
                 if tokens_by_m:
                     lyrics_attached += attach_lyrics_by_measure(sys_built_measures, tokens_by_m)
 

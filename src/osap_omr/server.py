@@ -10,8 +10,10 @@ Expone una cola asíncrona en segundo plano (1 worker secuencial para no saturar
 
 from __future__ import annotations
 
+import hashlib
 import json
 import queue
+import shutil
 import threading
 import time
 import uuid
@@ -25,7 +27,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
-from osap_omr.engines import OmrEngineError, run_engine
+from osap_omr.engines import run_engine_batch
 from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
 from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
 from osap_omr.postprocess import audit_musicxml
@@ -67,6 +69,24 @@ class JobState:
             "summary": self.summary,
             "error": self.error,
         }
+
+
+_CACHE_VERSION = "v1"
+
+
+def _compute_cache_key(
+    pdf_bytes: bytes,
+    *,
+    pages_spec: str | None,
+    bars_per_system: int,
+    extract_lyrics: bool,
+    visual_verify: bool,
+) -> str:
+    h = hashlib.sha256()
+    h.update(_CACHE_VERSION.encode())
+    h.update(f"|{pages_spec or ''}|{bars_per_system}|{int(extract_lyrics)}|{int(visual_verify)}|".encode())
+    h.update(pdf_bytes)
+    return h.hexdigest()[:32]
 
 
 class OmrJobManager:
@@ -162,14 +182,52 @@ class OmrJobManager:
         staves_dir = job_dir / "staves"
         omr_dir = job_dir / "omr"
 
+        # Caché lossless por SHA-256 de (PDF + parámetros): evita reconvertir la misma partitura
+        cache_key = _compute_cache_key(
+            pdf_path.read_bytes(),
+            pages_spec=state.pages_spec,
+            bars_per_system=state.bars_per_system,
+            extract_lyrics=state.extract_lyrics,
+            visual_verify=state.visual_verify,
+        )
+        cache_dir = self.work_root / "_cache" / cache_key
+        cached_xml = cache_dir / "assembled.musicxml"
+        cached_report = cache_dir / "audit_report.json"
+        cached_diff = cache_dir / "visual_diff.html"
+        if cached_xml.is_file() and cached_report.is_file():
+            assembled_xml = job_dir / f"{pdf_path.stem}_assembled.musicxml"
+            shutil.copy2(cached_xml, assembled_xml)
+            report_path = job_dir / "audit_report.json"
+            shutil.copy2(cached_report, report_path)
+            diff_html: Path | None = None
+            if cached_diff.is_file():
+                diff_html = job_dir / "visual_diff.html"
+                shutil.copy2(cached_diff, diff_html)
+            summary = json.loads(report_path.read_text(encoding="utf-8"))
+            with self._lock:
+                if state.cancel_requested:
+                    state.status = "cancelled"
+                    return
+                state.pages_total = max(1, state.pages_total)
+                state.pages_done = state.pages_total
+                state.status = "ready"
+                state.musicxml_path = str(assembled_xml)
+                state.visual_diff_path = str(diff_html) if diff_html else None
+                state.audit_report_path = str(report_path)
+                state.summary = summary
+                state.finished_at = time.time()
+            return
+
         prepared = prepare_pdf_pages(pdf_path, pages_dir, pages_spec=state.pages_spec, dpi=300)
         with self._lock:
             state.pages_total = len(prepared)
 
         staff_results: list[StaffOmrResult] = []
         score_meta: ScoreMetadata | None = None
+        all_crops: list[tuple[int, Any]] = []
+        crops_per_page: dict[int, int] = {}
 
-        for idx, p in enumerate(prepared, start=1):
+        for p in prepared:
             if state.cancel_requested:
                 return
             arr = np.asarray(Image.open(p.image_path).convert("L"))
@@ -179,24 +237,47 @@ class OmrJobManager:
                 if score_meta is None and staves:
                     score_meta = extract_score_metadata(p.image_path, staves[0].y_top)
                 crops = crop_staff_images(p.image_path, systems, staves_dir, p.page_number)
+                crops_per_page[p.page_number] = len(crops)
                 for crop in crops:
-                    if state.cancel_requested:
-                        return
-                    try:
-                        xml_path = run_engine("homr", crop.crop_path, omr_dir)
-                        staff_results.append(
-                            StaffOmrResult(
-                                page_number=p.page_number,
-                                system_index=crop.system_index,
-                                staff_index=crop.staff_index,
-                                xml_path=xml_path,
-                                crop=crop,
-                            )
-                        )
-                    except OmrEngineError:
-                        continue
-            with self._lock:
-                state.pages_done = idx
+                    all_crops.append((p.page_number, crop))
+            else:
+                with self._lock:
+                    state.pages_done += 1
+
+        if state.cancel_requested:
+            return
+        if not all_crops:
+            raise RuntimeError("No se detectaron pentagramas reconocibles en el PDF.")
+
+        done_per_page: dict[int, int] = {}
+
+        def _on_item_done(idx: int, _item: Any) -> None:
+            pnum = all_crops[idx][0]
+            done_per_page[pnum] = done_per_page.get(pnum, 0) + 1
+            if done_per_page[pnum] == crops_per_page.get(pnum, 0):
+                with self._lock:
+                    state.pages_done = min(state.pages_total, state.pages_done + 1)
+
+        batch_out = run_engine_batch(
+            "homr",
+            [c.crop_path for _pn, c in all_crops],
+            omr_dir,
+            on_item_done=_on_item_done,
+            is_cancelled=lambda: state.cancel_requested,
+        )
+        for (pnum, crop), (_img_p, xml_path, _err) in zip(all_crops, batch_out, strict=False):
+            if state.cancel_requested:
+                return
+            if xml_path is not None:
+                staff_results.append(
+                    StaffOmrResult(
+                        page_number=pnum,
+                        system_index=crop.system_index,
+                        staff_index=crop.staff_index,
+                        xml_path=xml_path,
+                        crop=crop,
+                    )
+                )
 
         if state.cancel_requested:
             return
@@ -211,11 +292,13 @@ class OmrJobManager:
             score_metadata=score_meta,
             extract_lyrics=state.extract_lyrics,
             bars_per_system=state.bars_per_system,
+            pdf_path=pdf_path,
+            pdf_dpi=300,
         )
         report = audit_musicxml(assembled_xml)
 
         vis_dict: dict[str, Any] | None = None
-        diff_html: Path | None = None
+        diff_html = None
         if state.visual_verify and asm.measure_refs:
             diff_html = job_dir / "visual_diff.html"
             extra_warns = asm.musical_rules.homophonic_rest_warnings if asm.musical_rules else None
@@ -224,7 +307,7 @@ class OmrJobManager:
             )
             vis_dict = vis.to_dict()
 
-        summary: dict[str, Any] = {
+        summary = {
             "metadata": asdict(score_meta) if score_meta else {},
             "parts_count": asm.parts_count,
             "measures_per_part": asm.measures_per_part,
@@ -239,6 +322,16 @@ class OmrJobManager:
         }
         report_path = job_dir / "audit_report.json"
         report_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        # Guardar resultado lossless en caché SHA-256 (best-effort)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(assembled_xml, cached_xml)
+            shutil.copy2(report_path, cached_report)
+            if diff_html is not None and diff_html.is_file():
+                shutil.copy2(diff_html, cached_diff)
+        except Exception:  # noqa: BLE001, S110
+            pass
 
         with self._lock:
             if state.cancel_requested:

@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
-from osap_omr.engines import OmrEngineError, run_engine
+from osap_omr.engines import OmrEngineError, default_omr_workers, run_engine, run_engine_batch
 from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
 from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
 from osap_omr.postprocess import audit_musicxml
@@ -154,6 +154,7 @@ def main() -> int:
     staff_results: list[StaffOmrResult] = []
     layout_summary: list[dict[str, object]] = []
     score_meta: ScoreMetadata | None = None
+    all_crops: list[tuple[int, object]] = []
 
     for p in prepared:
         arr = np.asarray(Image.open(p.image_path).convert("L"))
@@ -177,30 +178,35 @@ def main() -> int:
         print(f"  [pág {p.page_number}] {len(staves)} pentagramas en {len(systems)} sistemas {sys_sizes}")
         crops = crop_staff_images(p.image_path, systems, staves_dir, p.page_number)
         layout_summary.append({"page": p.page_number, "staves": len(staves), "systems": sys_sizes})
-
         for crop in crops:
-            t_st = time.perf_counter()
-            try:
-                xml_path = run_engine(args.engine, crop.crop_path, omr_dir)
-                staff_results.append(
-                    StaffOmrResult(
-                        page_number=p.page_number,
-                        system_index=crop.system_index,
-                        staff_index=crop.staff_index,
-                        xml_path=xml_path,
-                        crop=crop,
-                    )
+            all_crops.append((p.page_number, crop))
+
+    t_omr = time.perf_counter()
+    workers = default_omr_workers()
+    print(f"  ejecutando OMR ({args.engine}) sobre {len(all_crops)} pentagramas con {workers} workers...", flush=True)
+    batch_out = run_engine_batch(
+        args.engine,
+        [c.crop_path for _pn, c in all_crops],
+        omr_dir,
+        workers=workers,
+    )
+    for (page_num, crop), (_img_p, xml_path, err) in zip(all_crops, batch_out, strict=True):
+        if xml_path is not None:
+            staff_results.append(
+                StaffOmrResult(
+                    page_number=page_num,
+                    system_index=crop.system_index,
+                    staff_index=crop.staff_index,
+                    xml_path=xml_path,
+                    crop=crop,
                 )
-                print(
-                    f"    p{p.page_number} sys{crop.system_index + 1} st{crop.staff_index + 1}: "
-                    f"OK ({round(time.perf_counter() - t_st, 1)}s)",
-                    flush=True,
-                )
-            except OmrEngineError as exc:
-                print(
-                    f"    p{p.page_number} sys{crop.system_index + 1} st{crop.staff_index + 1}: ERROR ({exc})",
-                    flush=True,
-                )
+            )
+        else:
+            print(
+                f"    p{page_num} sys{crop.system_index + 1} st{crop.staff_index + 1}: ERROR ({err})",
+                flush=True,
+            )
+    print(f"  OMR completado: {len(staff_results)}/{len(all_crops)} pentagramas en {round(time.perf_counter() - t_omr, 1)}s", flush=True)
 
     assembled_xml = args.out / f"{args.pdf.stem}_assembled.musicxml"
     asm = assemble_score(
@@ -211,6 +217,8 @@ def main() -> int:
         key_override=args.key,
         extract_lyrics=not args.no_lyrics,
         bars_per_system=args.bars_per_system,
+        pdf_path=args.pdf,
+        pdf_dpi=args.dpi,
     )
     report = audit_musicxml(assembled_xml)
 
