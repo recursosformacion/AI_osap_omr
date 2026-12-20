@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
+from osap_omr.deep_study import assess_deep_study, render_musicxml_to_pdf, run_deep_study_on_job
 from osap_omr.engines import run_engine_batch
 from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
 from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
@@ -52,6 +53,7 @@ class JobState:
     musicxml_path: str | None = None
     visual_diff_path: str | None = None
     audit_report_path: str | None = None
+    edited: bool = False
     summary: dict[str, Any] | None = None
     error: str | None = None
 
@@ -66,6 +68,7 @@ class JobState:
             "finished_at": self.finished_at,
             "has_musicxml": bool(self.musicxml_path and Path(self.musicxml_path).is_file()),
             "has_visual_diff": bool(self.visual_diff_path and Path(self.visual_diff_path).is_file()),
+            "edited": self.edited,
             "summary": self.summary,
             "error": self.error,
         }
@@ -150,6 +153,84 @@ class OmrJobManager:
 
     def pending_count(self) -> int:
         return self._queue.qsize()
+
+    def save_edited_musicxml(self, job_id: str, xml_bytes: bytes) -> JobState | None:
+        """Guarda una versión editada (p. ej. desde MuseEncore) como MusicXML activo del job."""
+        if b"<score-partwise" not in xml_bytes and b"<score-timewise" not in xml_bytes:
+            raise ValueError("El contenido no parece un MusicXML válido.")
+        with self._lock:
+            st = self._jobs.get(job_id)
+            if st is None:
+                return None
+            job_dir = self.work_root / job_id
+            stem = Path(st.filename).stem
+            edited_path = job_dir / f"{stem}_edited.musicxml"
+            edited_path.write_bytes(xml_bytes)
+            # Invalidar PDF renderizado previo para que se regenere con la versión editada
+            (job_dir / f"{stem}_rendered.pdf").unlink(missing_ok=True)
+            st.musicxml_path = str(edited_path)
+            st.edited = True
+            return st
+
+    def start_deep_study(self, job_id: str) -> JobState | None:
+        """Lanza Fase 2 (Estudio profundo dirigido) en segundo plano sobre un job ya terminado."""
+        with self._lock:
+            st = self._jobs.get(job_id)
+            if st is None:
+                return None
+            if st.status != "ready":
+                raise RuntimeError(f"El job debe estar listo para el estudio profundo (estado={st.status}).")
+            st.status = "running"
+            st.error = None
+            st.finished_at = None
+
+        def _bg() -> None:
+            try:
+                job_dir = self.work_root / job_id
+                pdf_path = job_dir / st.filename
+                prev_xml = Path(st.musicxml_path) if st.musicxml_path else job_dir / f"{pdf_path.stem}_assembled.musicxml"
+                prev_report = audit_musicxml(prev_xml)
+                prev_vis = (st.summary or {}).get("visual_verification") if st.summary else None
+                raw_meta = (st.summary or {}).get("metadata") if st.summary else None
+                meta = ScoreMetadata(**raw_meta) if isinstance(raw_meta, dict) and raw_meta else None
+
+                new_xml, diff_html, new_report, vis_dict, plan = run_deep_study_on_job(
+                    job_dir,
+                    pdf_path,
+                    score_metadata=meta,
+                    extract_lyrics=st.extract_lyrics,
+                    bars_per_system=st.bars_per_system,
+                    prev_report=prev_report,
+                    prev_visual=prev_vis,
+                )
+                (job_dir / f"{pdf_path.stem}_rendered.pdf").unlink(missing_ok=True)
+                updated_summary = dict(st.summary or {})
+                updated_summary.update(
+                    {
+                        "rhythm_accuracy_pct": new_report.rhythm_accuracy_pct,
+                        "total_notes": new_report.total_notes,
+                        "issues_count": len(new_report.issues),
+                        "visual_verification": vis_dict,
+                        "deep_study": plan.to_dict(),
+                    }
+                )
+                report_path = job_dir / "audit_report.json"
+                report_path.write_text(json.dumps(updated_summary, indent=2, ensure_ascii=False), encoding="utf-8")
+                with self._lock:
+                    st.status = "ready"
+                    st.musicxml_path = str(new_xml)
+                    st.visual_diff_path = str(diff_html) if diff_html else st.visual_diff_path
+                    st.audit_report_path = str(report_path)
+                    st.summary = updated_summary
+                    st.finished_at = time.time()
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    st.status = "ready"
+                    st.error = f"Estudio profundo no pudo completarse: {exc}"
+                    st.finished_at = time.time()
+
+        threading.Thread(target=_bg, name=f"osap-omr-deep-{job_id}", daemon=True).start()
+        return st
 
     def _run_loop(self) -> None:
         while True:
@@ -307,6 +388,7 @@ class OmrJobManager:
             )
             vis_dict = vis.to_dict()
 
+        deep_plan = assess_deep_study(report, vis_dict, total_staves=len(staff_results))
         summary = {
             "metadata": asdict(score_meta) if score_meta else {},
             "parts_count": asm.parts_count,
@@ -319,6 +401,7 @@ class OmrJobManager:
             "total_notes": report.total_notes,
             "issues_count": len(report.issues),
             "visual_verification": vis_dict,
+            "deep_study": deep_plan.to_dict(),
         }
         report_path = job_dir / "audit_report.json"
         report_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -398,8 +481,53 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="MusicXML no disponible")
         return FileResponse(
             state.musicxml_path,
-            media_type="application/vnd.recordare.musicxml+xml",
+            media_type="application/xml; charset=utf-8",
             filename=Path(state.musicxml_path).name,
+        )
+
+    @app.put("/v1/jobs/{job_id}/musicxml")
+    async def put_musicxml(
+        job_id: str,
+        file: Annotated[UploadFile, File(...)],
+    ) -> dict[str, Any]:
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="Fichero MusicXML vacío")
+        try:
+            state = manager.save_edited_musicxml(job_id, data)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if state is None:
+            raise HTTPException(status_code=404, detail="Job no encontrado")
+        return state.to_public_dict()
+
+    @app.post("/v1/jobs/{job_id}/deep-study", status_code=202)
+    def deep_study_job(job_id: str) -> dict[str, Any]:
+        try:
+            state = manager.start_deep_study(job_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if state is None:
+            raise HTTPException(status_code=404, detail="Job no encontrado")
+        return state.to_public_dict()
+
+    @app.get("/v1/jobs/{job_id}/rendered-pdf")
+    def get_rendered_pdf(job_id: str) -> FileResponse:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible para exportar PDF")
+        xml_path = Path(state.musicxml_path)
+        stem = Path(state.filename).stem
+        out_pdf = manager.work_root / job_id / f"{stem}_rendered.pdf"
+        if not out_pdf.is_file() or out_pdf.stat().st_mtime < xml_path.stat().st_mtime:
+            try:
+                render_musicxml_to_pdf(xml_path, out_pdf)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"No se pudo generar el PDF: {exc}") from exc
+        return FileResponse(
+            str(out_pdf),
+            media_type="application/pdf",
+            filename=f"{stem}.pdf",
         )
 
     @app.get("/v1/jobs/{job_id}/pdf")

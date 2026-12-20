@@ -136,3 +136,49 @@ def test_music_rules_68_whole_rest_and_duplet() -> None:
     assert abs(float(m1.highestTime) - 3.0) < 0.01
     assert abs(float(m2.highestTime) - 3.0) < 0.01
 
+
+def test_put_edited_musicxml_and_render_pdf(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from music21 import key, meter, note, stream
+
+    from osap_omr.server import create_app
+
+    sc = stream.Score()
+    p = stream.Part(id="P1")
+    m = stream.Measure(number=1)
+    m.insert(0, key.Key("C"))
+    m.insert(0, meter.TimeSignature("4/4"))
+    for n_name in ("C5", "E5", "G5", "C6"):
+        m.append(note.Note(n_name, quarterLength=1.0))
+    p.append(m)
+    sc.insert(0, p)
+    sample_xml = tmp_path / "edited.musicxml"
+    sc.write("musicxml", fp=str(sample_xml))
+    xml_bytes = sample_xml.read_bytes()
+
+    app = create_app(work_root=tmp_path / "jobs")
+    client = TestClient(app)
+    with patch("osap_omr.server.OmrJobManager._process_job", return_value=None):
+        r_job = client.post("/v1/jobs", files={"file": ("song.pdf", b"%PDF-1.4\n%%EOF", "application/pdf")})
+    job_id = r_job.json()["job_id"]
+
+    # Guardar versión editada en MuseEncore
+    r_put = client.put(
+        f"/v1/jobs/{job_id}/musicxml",
+        files={"file": ("song_edited.musicxml", xml_bytes, "application/xml")},
+    )
+    assert r_put.status_code == 200, r_put.text
+    assert r_put.json()["edited"] is True
+
+    # Descargar MusicXML debe devolver la versión editada
+    r_get = client.get(f"/v1/jobs/{job_id}/musicxml")
+    assert r_get.status_code == 200
+    assert b"<score-partwise" in r_get.content
+
+    # Exportar a PDF desde el MusicXML editado debe devolver un PDF real
+    r_pdf = client.get(f"/v1/jobs/{job_id}/rendered-pdf")
+    assert r_pdf.status_code == 200, r_pdf.text
+    assert r_pdf.headers["content-type"].startswith("application/pdf")
+    assert r_pdf.content.startswith(b"%PDF-")
+
+
