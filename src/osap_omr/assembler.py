@@ -92,8 +92,27 @@ def _slot_mapping(staff_count: int, max_staves: int) -> list[int]:
     return list(range(staff_count))
 
 
-def _is_vocal_slot(slot: int, max_staves: int) -> bool:
+def _is_satb_a_cappella(max_staves: int, slot_clefs: dict[int, tuple[str, int, int]] | None) -> bool:
+    """Detecta coro SATB a cappella (4 pentagramas con Tenor en G2-8vb o clave de Do en slot 2)."""
+    if max_staves != 4 or not slot_clefs:
+        return False
+    c2 = slot_clefs.get(2)
+    c3 = slot_clefs.get(3)
+    if c2 is None or c3 is None:
+        return False
+    # Slot 2 = Tenor (G2-8vb o C4) y Slot 3 = Bajo (F4) -> SATB a cappella, no 2 voces + teclado
+    return ((c2[0] == "G" and c2[2] == -1) or (c2[0] == "C" and c2[1] == 4)) and c3[0] == "F"
+
+
+def _is_vocal_slot(
+    slot: int,
+    max_staves: int,
+    *,
+    satb_a_cappella: bool = False,
+) -> bool:
     """Indica si un slot corresponde a una parte vocal susceptible de llevar letra."""
+    if satb_a_cappella:
+        return True
     if max_staves == 1:
         return True
     if max_staves == 2:
@@ -101,7 +120,9 @@ def _is_vocal_slot(slot: int, max_staves: int) -> bool:
     return slot < max_staves - 2
 
 
-def _part_label(slot: int, max_staves: int) -> str:
+def _part_label(slot: int, max_staves: int, *, satb_a_cappella: bool = False) -> str:
+    if satb_a_cappella and max_staves == 4:
+        return ["Soprano", "Contralto", "Tenor", "Bajo"][slot]
     if max_staves == 4:
         return ["Voz 1", "Voz 2", "Teclado (MD)", "Teclado (MI)"][slot]
     if max_staves == 6:
@@ -113,7 +134,9 @@ def _part_label(slot: int, max_staves: int) -> str:
     return f"Parte {slot + 1}"
 
 
-def _part_abbrev(slot: int, max_staves: int) -> str:
+def _part_abbrev(slot: int, max_staves: int, *, satb_a_cappella: bool = False) -> str:
+    if satb_a_cappella and max_staves == 4:
+        return ["S", "C", "T", "B"][slot]
     if max_staves == 6:
         return ["S", "C", "T", "B", "Pno.", "Pno."][slot]
     if max_staves == 4:
@@ -474,6 +497,7 @@ def assemble_score(
     current_ks = key.KeySignature(current_sharps)
 
     slot_clefs = _consensus_slot_clefs([(slots, rm) for _, slots, rm in system_payloads], max_staves)
+    satb_a_cappella = _is_satb_a_cappella(max_staves, slot_clefs)
 
     score = stream.Score()
     from music21 import metadata
@@ -491,8 +515,8 @@ def assemble_score(
     parts: list[stream.Part] = []
     for slot in range(max_staves):
         p = stream.Part(id=f"P{slot + 1}")
-        p.partName = _part_label(slot, max_staves)
-        p.partAbbreviation = _part_abbrev(slot, max_staves)
+        p.partName = _part_label(slot, max_staves, satb_a_cappella=satb_a_cappella)
+        p.partAbbreviation = _part_abbrev(slot, max_staves, satb_a_cappella=satb_a_cappella)
         parts.append(p)
 
     current_measure_no = 1
@@ -517,7 +541,7 @@ def assemble_score(
                 continue
             for i, slot in enumerate(slots):
                 item = sys_items[i]
-                if item.crop is not None and _is_vocal_slot(slot, max_staves):
+                if item.crop is not None and _is_vocal_slot(slot, max_staves, satb_a_cappella=satb_a_cappella):
                     pw: list[tuple[float, float, float, float, str]] | None = None
                     if pdf_path is not None and pdf_path.is_file():
                         if item.page_number not in pdf_words_cache:
@@ -666,7 +690,7 @@ def assemble_score(
             ):
                 crop = entry[0].crop
                 bounds = _fit_bounds_to_measures(crop.measure_bounds_x, n_measures)
-                part_name = _part_label(slot, max_staves)
+                part_name = _part_label(slot, max_staves, satb_a_cappella=satb_a_cappella)
                 for m_offset, m_built in enumerate(sys_built_measures):
                     if m_offset + 1 < len(bounds):
                         measure_refs.append(
@@ -723,7 +747,7 @@ def assemble_score(
     )
 
     clefs_readable = {
-        _part_label(s, max_staves): f"{sig}{ln}" + ("-8vb" if oc == -1 else "")
+        _part_label(s, max_staves, satb_a_cappella=satb_a_cappella): f"{sig}{ln}" + ("-8vb" if oc == -1 else "")
         for s, (sig, ln, oc) in slot_clefs.items()
     }
     return AssemblySummary(

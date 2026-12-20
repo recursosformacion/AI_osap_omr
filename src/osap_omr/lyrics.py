@@ -409,7 +409,7 @@ def extract_pdf_page_words(
     *,
     dpi: int = 300,
 ) -> list[tuple[float, float, float, float, str]]:
-    """Extrae palabras vectoriales de una página PDF en coordenadas de píxel a `dpi` (vacío si es escaneado)."""
+    """Extrae palabras vectoriales de texto (excluyendo fuentes musicales) en coordenadas de píxel a `dpi`."""
     try:
         import pymupdf
 
@@ -419,12 +419,51 @@ def extract_pdf_page_words(
                 return []
             page = doc[page_number - 1]
             scale = dpi / 72.0
-            words = page.get_text("words")
-            return [
-                (float(w[0]) * scale, float(w[1]) * scale, float(w[2]) * scale, float(w[3]) * scale, str(w[4]))
-                for w in words
-                if str(w[4]).strip()
-            ]
+
+            # Identificar fuentes musicales (p. ej. Finale/Maestro/Petrucci) que codifican
+            # claves/notas como '&', '˙', 'œ', 'π', 'V', '?' para excluirlas de las letras.
+            raw_dict = page.get_text("dict")
+            font_samples: dict[str, list[str]] = {}
+            for blk in raw_dict.get("blocks", []):
+                for ln in blk.get("lines", []):
+                    for sp in ln.get("spans", []):
+                        txt = str(sp.get("text") or "").strip()
+                        if txt:
+                            font_samples.setdefault(str(sp.get("font") or ""), []).append(txt)
+
+            music_fonts: set[str] = set()
+            music_glyphs = set("&?˙œπŒ‰ÂÊËÎÏÔÖÙÛÜ")
+            for fname, toks in font_samples.items():
+                low = fname.lower()
+                if any(k in low for k in ("maestro", "petrucci", "opus", "bravura", "leland", "sonata", "engraver", "music")):
+                    music_fonts.add(fname)
+                    continue
+                if len(toks) >= 8:
+                    non_word = sum(
+                        1
+                        for t in toks
+                        if any(ch in music_glyphs for ch in t) or not re.search(r"[A-Za-zÀ-ÿ]{2,}", t)
+                    )
+                    if non_word / len(toks) >= 0.70:
+                        music_fonts.add(fname)
+
+            out: list[tuple[float, float, float, float, str]] = []
+            for blk in raw_dict.get("blocks", []):
+                for ln in blk.get("lines", []):
+                    for sp in ln.get("spans", []):
+                        if str(sp.get("font") or "") in music_fonts:
+                            continue
+                        txt = str(sp.get("text") or "").strip()
+                        if not txt:
+                            continue
+                        x0, y0, x1, y1 = sp["bbox"]
+                        span_w = max(1.0, float(x1) - float(x0))
+                        total_len = max(1, len(txt))
+                        for m_w in re.finditer(r"\S+", txt):
+                            wx0 = float(x0) + (m_w.start() / total_len) * span_w
+                            wx1 = float(x0) + (m_w.end() / total_len) * span_w
+                            out.append((wx0 * scale, float(y0) * scale, wx1 * scale, float(y1) * scale, m_w.group(0)))
+            return out
         finally:
             doc.close()
     except Exception:  # noqa: BLE001
