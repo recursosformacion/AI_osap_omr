@@ -51,8 +51,8 @@ def test_diffsinger_phonemizer_and_gender() -> None:
     assert syllable_to_es_phonemes("nyo") == ["es/nJ", "es/o"]
     assert syllable_to_es_phonemes("ça") == ["es/s", "es/a"]
     assert syllable_to_es_phonemes("quí") == ["es/k", "es/i"]
-    assert gender_for_part_name("Soprano") < 0.0
-    assert gender_for_part_name("Bajo") > 0.5
+    assert gender_for_part_name("Soprano") > 0.0
+    assert gender_for_part_name("Bajo") < -4.0
 
 
 def test_synthesize_satb_wav_and_http_endpoints(tmp_path: Path) -> None:

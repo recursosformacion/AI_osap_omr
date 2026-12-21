@@ -24,14 +24,15 @@ DS_HOP = 512
 DS_FPS = DS_SR / DS_HOP  # 86.1328125 frames/s
 DS_MAX_DEPTH = 0.3
 
-# Perfil de género (`gender` en [-1, +1]) para diferenciar Soprano/Contralto/Tenor/Bajo con CHiAKi
+# Desplazamiento de formantes (`gender` = key_shift en semitonos, rango CHiAKi [-12, +5])
+# Negativo = timbre más grave/masculino; positivo = más agudo/femenino
 _GENDER_BY_ROLE: dict[str, float] = {
-    "soprano": -0.10,
-    "contralto": 0.08,
-    "alto": 0.08,
-    "tenor": 0.52,
-    "bajo": 0.85,
-    "bass": 0.85,
+    "soprano": 1.0,
+    "contralto": -1.5,
+    "alto": -1.5,
+    "tenor": -5.0,
+    "bajo": -8.0,
+    "bass": -8.0,
     "voz": 0.0,
 }
 
