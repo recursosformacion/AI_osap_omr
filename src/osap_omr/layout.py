@@ -143,48 +143,73 @@ def _find_horizontal_line_centers(ink: np.ndarray, min_density: float = 0.28) ->
 
 
 def detect_staves(gray: np.ndarray) -> list[StaffBand]:
-    """Agrupa las líneas horizontales en pentagramas de 5 líneas equiespaciadas."""
-    ink = (gray < 185).astype(np.uint8)
+    """Agrupa las líneas horizontales en pentagramas de 5 líneas equiespaciadas.
+
+    Combina dos umbrales de binarización (185 y 215) y un detector de peine de 5 líneas para
+    rescatar pentagramas tenues o atravesados por haces densos de corcheas.
+    """
     h, w = gray.shape
-    centers = _find_horizontal_line_centers(ink, min_density=0.26)
-    if len(centers) < 5:
+    ink185 = (gray < 185).astype(np.uint8)
+    ink215 = (gray < 215).astype(np.uint8)
+    raw = sorted(set(_find_horizontal_line_centers(ink185, 0.24) + _find_horizontal_line_centers(ink215, 0.24)))
+    if len(raw) < 5:
         return []
 
-    # Agrupar líneas consecutivas con espaciado típico de pentagrama real (12..45 px a 300 DPI).
-    # Un umbral >= 12 px evita detectar facsímiles en miniatura de portadas editoriales.
+    centers: list[int] = []
+    for c in raw:
+        if not centers or c - centers[-1] > 4:
+            centers.append(c)
+        else:
+            centers[-1] = (centers[-1] + c) // 2
+
+    row_d = ink215.mean(axis=1)
     min_staff_width = int(w * 0.35)
     staves: list[StaffBand] = []
-    i = 0
-    while i <= len(centers) - 5:
-        window = centers[i : i + 5]
-        gaps = [window[k + 1] - window[k] for k in range(4)]
-        med = float(np.median(gaps))
-        if 12.0 <= med <= 45.0 and all(abs(g - med) <= max(3.5, med * 0.35) for g in gaps):
-            y_top = window[0]
-            y_bottom = window[-1]
-            # Estimar x_left / x_right del pentagrama ignorando sombras de los bordes del escaneo (3%)
-            margin = max(20, int(w * 0.03))
-            band_ink = ink[max(0, y_top - 2) : min(h, y_bottom + 3), margin : w - margin]
-            col_hits = band_ink.sum(axis=0) >= 3
-            xs = np.where(col_hits)[0]
-            x_left = int(xs[0]) + margin if len(xs) > 0 else margin
-            x_right = int(xs[-1]) + margin if len(xs) > 0 else w - margin - 1
-            if (x_right - x_left) < min_staff_width:
-                i += 1
+    used_y = np.zeros(h, dtype=bool)
+
+    for idx_c, y0 in enumerate(centers):
+        if used_y[max(0, y0 - 6) : min(h, y0 + 7)].any():
+            continue
+        cand_gaps = [c - y0 for c in centers[idx_c + 1 : idx_c + 8] if 12 <= (c - y0) <= 45]
+        cand_gaps += [(c - y0) // 2 for c in centers[idx_c + 1 : idx_c + 8] if 24 <= (c - y0) <= 90]
+        best_s: int | None = None
+        best_score = -1.0
+        for s in sorted(set(cand_gaps)):
+            if not (12 <= s <= 45) or y0 + 4 * s >= h - 4:
                 continue
-            staves.append(
-                StaffBand(
-                    index=len(staves),
-                    y_top=y_top,
-                    y_bottom=y_bottom,
-                    line_spacing=med,
-                    x_left=x_left,
-                    x_right=x_right,
-                )
+            tooth_vals = [float(row_d[max(0, y0 + k * s - 3) : min(h, y0 + k * s + 4)].max()) for k in range(5)]
+            if min(tooth_vals) >= 0.20 and float(np.mean(tooth_vals)) >= 0.30:
+                mid_vals = [float(row_d[int(y0 + (k + 0.5) * s)]) for k in range(4)]
+                if float(np.mean(tooth_vals)) - float(np.mean(mid_vals)) >= 0.12:
+                    sc = float(np.mean(tooth_vals))
+                    if sc > best_score:
+                        best_score = sc
+                        best_s = s
+        if best_s is None:
+            continue
+
+        y_top = y0
+        y_bottom = y0 + 4 * best_s
+        # Estimar x_left / x_right del pentagrama ignorando sombras de los bordes del escaneo (3%)
+        margin = max(20, int(w * 0.03))
+        band_ink = ink215[max(0, y_top - 2) : min(h, y_bottom + 3), margin : w - margin]
+        col_hits = band_ink.sum(axis=0) >= 3
+        xs = np.where(col_hits)[0]
+        x_left = int(xs[0]) + margin if len(xs) > 0 else margin
+        x_right = int(xs[-1]) + margin if len(xs) > 0 else w - margin - 1
+        if (x_right - x_left) < min_staff_width:
+            continue
+        staves.append(
+            StaffBand(
+                index=len(staves),
+                y_top=y_top,
+                y_bottom=y_bottom,
+                line_spacing=float(best_s),
+                x_left=x_left,
+                x_right=x_right,
             )
-            i += 5
-        else:
-            i += 1
+        )
+        used_y[max(0, y_top - 6) : min(h, y_bottom + 7)] = True
     return staves
 
 
@@ -194,21 +219,21 @@ def _has_left_connector(ink: np.ndarray, upper: StaffBand, lower: StaffBand) -> 
     y1 = lower.y_top - 4
     if y1 <= y0:
         return True
-    # Buscar la barra de sistema justo desde el borde izquierdo hacia la derecha (saltando la llave '{')
+    # Buscar la barra de sistema en el tercio izquierdo (saltando nombres largos como "Mezzosoprano")
     x_ref = min(upper.x_left, lower.x_left)
     x0 = max(0, x_ref - 4)
-    x1 = min(ink.shape[1], max(upper.x_left, lower.x_left) + 180)
+    x1 = min(ink.shape[1], max(upper.x_left, lower.x_left, int(ink.shape[1] * 0.32)) + 120)
     if x1 <= x0:
         return False
     strip = ink[y0:y1, x0:x1]
-    return float(strip.mean(axis=0).max()) >= 0.80
+    return float(strip.mean(axis=0).max()) >= 0.72
 
 
 def group_staves_into_systems(gray: np.ndarray, staves: list[StaffBand]) -> list[SystemBand]:
     """Agrupa pentagramas en sistemas usando la barra vertical continua del margen izquierdo."""
     if not staves:
         return []
-    ink = (gray < 185).astype(np.uint8)
+    ink = (gray < 215).astype(np.uint8)
     systems: list[SystemBand] = []
     current: list[StaffBand] = [staves[0]]
 
