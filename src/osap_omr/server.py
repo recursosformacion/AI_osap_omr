@@ -11,12 +11,14 @@ Expone una cola asíncrona en segundo plano (1 worker secuencial para no saturar
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import queue
 import shutil
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
@@ -136,6 +138,55 @@ class OmrJobManager:
         with self._lock:
             self._jobs[job_id] = state
         self._queue.put(job_id)
+        return state
+
+    def import_musicxml(self, data: bytes, filename: str) -> JobState:
+        """Crea un job ya en estado `ready` a partir de un `.musicxml`, `.xml` o `.mxl` subido por el usuario."""
+        raw_name = Path(filename or "partitura.musicxml").name
+        xml_bytes = data
+        if raw_name.lower().endswith(".mxl") or data[:2] == b"PK":
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    names = [n for n in zf.namelist() if not n.startswith("META-INF/") and n.lower().endswith((".musicxml", ".xml"))]
+                    if not names:
+                        raise ValueError("El archivo .mxl no contiene ningún MusicXML válido.")
+                    xml_bytes = zf.read(names[0])
+            except zipfile.BadZipFile as exc:
+                raise ValueError("El archivo .mxl está dañado o no es un ZIP válido.") from exc
+
+        if b"<score-partwise" not in xml_bytes and b"<score-timewise" not in xml_bytes:
+            raise ValueError("El archivo no es un MusicXML válido.")
+
+        job_id = uuid.uuid4().hex[:16]
+        job_dir = self.work_root / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        stem = Path(raw_name).stem or "partitura"
+        dst_xml = job_dir / f"{stem}_imported.musicxml"
+        dst_xml.write_bytes(xml_bytes)
+
+        audit = audit_musicxml(dst_xml)
+        summary: dict[str, Any] = {
+            "source_kind": "musicxml_import",
+            "parts": audit.parts_count,
+            "measures": audit.measures_count,
+            "rhythm_ok_pct": audit.rhythm_ok_pct,
+            "lyrics_count": audit.lyrics_count,
+        }
+        now = time.time()
+        state = JobState(
+            job_id=job_id,
+            filename=raw_name,
+            status="ready",
+            created_at=now,
+            started_at=now,
+            finished_at=now,
+            pages_total=0,
+            pages_done=0,
+            musicxml_path=str(dst_xml),
+            summary=summary,
+        )
+        with self._lock:
+            self._jobs[job_id] = state
         return state
 
     def get(self, job_id: str) -> JobState | None:
@@ -464,6 +515,21 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             extract_lyrics=extract_lyrics,
             visual_verify=visual_verify,
         )
+        return state.to_public_dict()
+
+    @app.post("/v1/jobs/import-musicxml", status_code=200)
+    async def import_musicxml_job(
+        file: Annotated[UploadFile, File(...)],
+    ) -> dict[str, Any]:
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="Fichero MusicXML vacío")
+        try:
+            state = manager.import_musicxml(data, file.filename or "partitura.musicxml")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudo cargar el MusicXML: {exc}") from exc
         return state.to_public_dict()
 
     @app.get("/v1/jobs/{job_id}")
