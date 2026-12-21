@@ -12,3 +12,5 @@ output/
 *.mxl
 *.musicxml
 *.xml
+
+models/

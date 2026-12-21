@@ -8,6 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from music21 import key, meter, note, stream
 
+from osap_omr.diffsinger_onnx import gender_for_part_name, is_diffsinger_available, syllable_to_es_phonemes
 from osap_omr.server import create_app
 from osap_omr.vocal_synth import _parse_syllable_phonetics, list_synth_parts, synthesize_score_audio
 
@@ -45,18 +46,34 @@ def test_phonemizer_catalan_spanish() -> None:
     assert _parse_syllable_phonetics("sen")[2] == "n"
 
 
+def test_diffsinger_phonemizer_and_gender() -> None:
+    assert syllable_to_es_phonemes("llun") == ["es/lh", "es/u", "es/n"]
+    assert syllable_to_es_phonemes("nyo") == ["es/nJ", "es/o"]
+    assert syllable_to_es_phonemes("ça") == ["es/s", "es/a"]
+    assert syllable_to_es_phonemes("quí") == ["es/k", "es/i"]
+    assert gender_for_part_name("Soprano") < 0.0
+    assert gender_for_part_name("Bajo") > 0.5
+
+
 def test_synthesize_satb_wav_and_http_endpoints(tmp_path: Path) -> None:
     xml_path = _make_satb_with_lyrics(tmp_path / "satb.musicxml")
     parts = list_synth_parts(xml_path)
     assert len(parts) == 4
     assert all(p.is_vocal and p.has_lyrics for p in parts)
 
-    wav_out = synthesize_score_audio(xml_path, tmp_path / "tutti.wav", mode="tutti", audio_format="wav")
+    wav_out = synthesize_score_audio(
+        xml_path, tmp_path / "tutti.wav", mode="tutti", audio_format="wav", engine="formant"
+    )
     assert wav_out.is_file()
     assert wav_out.read_bytes()[:4] == b"RIFF"
 
     focus_out = synthesize_score_audio(
-        xml_path, tmp_path / "soprano_focus.wav", mode="focus", part_index=1, audio_format="wav"
+        xml_path,
+        tmp_path / "soprano_focus.wav",
+        mode="focus",
+        part_index=1,
+        audio_format="wav",
+        engine="formant",
     )
     assert focus_out.is_file() and focus_out.stat().st_size > 10000
 
@@ -72,7 +89,23 @@ def test_synthesize_satb_wav_and_http_endpoints(tmp_path: Path) -> None:
     assert r_parts.status_code == 200
     assert len(r_parts.json()["parts"]) == 4
 
-    r_audio = client.get(f"/v1/jobs/{job_id}/audio", params={"mode": "focus", "part_index": 1, "format": "wav"})
+    r_audio = client.get(
+        f"/v1/jobs/{job_id}/audio",
+        params={"mode": "focus", "part_index": 1, "format": "wav", "engine": "formant"},
+    )
     assert r_audio.status_code == 200
     assert r_audio.headers["content-type"].startswith("audio/wav")
     assert r_audio.content[:4] == b"RIFF"
+
+    if is_diffsinger_available():
+        ds_out = synthesize_score_audio(
+            xml_path,
+            tmp_path / "soprano_ds.wav",
+            mode="solo",
+            part_index=1,
+            audio_format="wav",
+            engine="diffsinger",
+            part_cache_dir=tmp_path / "part_cache",
+        )
+        assert ds_out.is_file() and ds_out.read_bytes()[:4] == b"RIFF"
+        assert ds_out.stat().st_size > 100000

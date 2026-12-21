@@ -1,15 +1,13 @@
-"""Síntesis vocal con letra y pistas de ensayo coral por voz (100 % open-source, CPU/NumPy).
+"""Síntesis vocal con letra y pistas de ensayo coral por voz (100 % open-source en CPU).
 
 Convierte un MusicXML (con letras alineadas `<lyric>`) en audio WAV o MP3:
-- Extrae notas, duraciones, tempo y sílabas de cada parte (`Soprano`, `Contralto`, `Tenor`, `Bajo`, teclado).
-- Fonemizador románico (español, catalán, latín, italiano, inglés) que descompone cada sílaba
-  en ataque consonántico + núcleo vocálico (a, e, i, o, u) + cierre consonántico.
-- Sintetizador vocal por formantes acústicos (F1-F4) calibrados por cuerda (S/C/T/B) con vibrato
-  natural, envolvente de fraseo y síntesis cálida de piano/órgano para acompañamiento.
-- Soporta modos de ensayo coral:
-  * `tutti`: todas las voces equilibradas en panorama estéreo.
-  * `focus`: voz elegida al 100 % + resto del coro/piano de fondo (30 %).
-  * `solo`: únicamente la voz elegida.
+- Motor principal neuronal **CHiAKi (DiffSinger ONNX + NSF-HiFiGAN Apache-2.0)** a 44,1 kHz
+  cuando el modelo está instalado localmente (`models/chiaki/Chiaki`): canta realmente la letra
+  en español, catalán, latín, italiano e inglés con diferenciación Soprano/Contralto/Tenor/Bajo.
+- Motor ligero de respaldo por **formantes acústicos** (22,05 kHz, NumPy puro) si se solicita
+  `engine="formant"` o el modelo neuronal no está instalado (p. ej. en CI).
+- Soporta modos de ensayo coral (`tutti`, `focus`, `solo`) y caché por voz en disco para que
+  cambiar entre Tutti / Solo / Voz destacada sea instantáneo.
 """
 
 from __future__ import annotations
@@ -27,7 +25,9 @@ from pathlib import Path
 import numpy as np
 from music21 import chord, converter, note, stream, tempo
 
-SR = 22050  # 22.05 kHz: nítido para voz coral y 2x más rápido en CPU
+from .diffsinger_onnx import DS_SR, is_diffsinger_available, synthesize_vocal_track_diffsinger
+
+SR = 22050  # 22.05 kHz para modo ligero por formantes
 
 # Formantes vocálicos (F1, F2, F3 en Hz) y anchos de banda (BW1, BW2, BW3)
 _VOWEL_FORMANTS: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {
@@ -208,10 +208,10 @@ def _synth_vocal_note(
     return y
 
 
-def _synth_instrument_note(midi: float, dur_sec: float) -> np.ndarray:
+def _synth_instrument_note(midi: float, dur_sec: float, sr: int = SR) -> np.ndarray:
     """Sintetiza una nota de piano/órgano suave para acompañamiento."""
-    n = max(64, round(dur_sec * SR))
-    t = np.arange(n, dtype=np.float32) / SR
+    n = max(64, round(dur_sec * sr))
+    t = np.arange(n, dtype=np.float32) / sr
     f0 = _midi_to_hz(midi)
     y = (
         0.60 * np.sin(2.0 * math.pi * f0 * t)
@@ -220,8 +220,8 @@ def _synth_instrument_note(midi: float, dur_sec: float) -> np.ndarray:
         + 0.05 * np.sin(2.0 * math.pi * 4.0 * f0 * t) * np.exp(-4.5 * t)
     ).astype(np.float32)
     decay = np.exp(-1.4 * t).astype(np.float32)
-    att = min(n // 4, int(0.012 * SR))
-    rel = min(n // 4, int(0.04 * SR))
+    att = min(n // 4, int(0.012 * sr))
+    rel = min(n // 4, int(0.04 * sr))
     env = decay
     if att > 1:
         env[:att] *= np.linspace(0.0, 1.0, att, dtype=np.float32)
@@ -259,6 +259,15 @@ def _detect_bpm(score: stream.Score) -> float:
     return 88.0
 
 
+def _resolve_engine(engine: str) -> str:
+    req = (engine or "auto").strip().lower()
+    if req == "formant":
+        return "formant"
+    if req == "diffsinger":
+        return "diffsinger" if is_diffsinger_available() else "formant"
+    return "diffsinger" if is_diffsinger_available() else "formant"
+
+
 def synthesize_score_audio(
     xml_path: Path,
     out_path: Path,
@@ -267,6 +276,8 @@ def synthesize_score_audio(
     part_index: int | None = None,  # 1-based para focus/solo
     audio_format: str = "mp3",  # "mp3" | "wav"
     bpm_override: float | None = None,
+    engine: str = "auto",  # "auto" | "diffsinger" | "formant"
+    part_cache_dir: Path | None = None,
 ) -> Path:
     """Genera audio WAV o MP3 cantando las letras del MusicXML en modo `tutti`, `focus` o `solo`."""
     score = converter.parse(str(xml_path), forceSource=True)
@@ -274,10 +285,13 @@ def synthesize_score_audio(
     if not parts:
         raise ValueError("La partitura no contiene partes para sintetizar.")
 
+    eff_engine = _resolve_engine(engine)
+    sr = DS_SR if eff_engine == "diffsinger" else SR
+
     bpm = bpm_override if (bpm_override and 30.0 <= bpm_override <= 220.0) else _detect_bpm(score)
     sec_per_ql = 60.0 / bpm
     total_ql = max(float(p.highestTime) for p in parts)
-    total_samples = max(SR, math.ceil((total_ql * sec_per_ql + 0.8) * SR))
+    total_samples = max(sr, math.ceil((total_ql * sec_per_ql + 0.8) * sr))
 
     mix_l = np.zeros(total_samples, dtype=np.float32)
     mix_r = np.zeros(total_samples, dtype=np.float32)
@@ -287,17 +301,26 @@ def synthesize_score_audio(
     if eff_mode not in ("tutti", "focus", "solo"):
         eff_mode = "tutti"
 
+    xml_mtime = xml_path.stat().st_mtime if xml_path.is_file() else 0.0
+    if part_cache_dir is not None:
+        part_cache_dir.mkdir(parents=True, exist_ok=True)
+
     for p_idx, p in enumerate(parts, start=1):
         if eff_mode == "solo" and part_index is not None and p_idx != part_index:
             continue
 
         pname = str(p.partName or f"Parte {p_idx}")
-        flat_notes = list(p.flatten().notes)
+        # Unir notas ligadas (tie) para que el cantante sostenga la vocal sin reatacar
+        try:
+            clean_part = p.stripTies(inPlace=False)
+        except (AttributeError, TypeError, ValueError):
+            clean_part = p
+        flat_notes = list(clean_part.flatten().notes)
         has_lyr = any(bool(getattr(el, "lyrics", None)) for el in flat_notes)
         profile, is_vocal = _voice_profile_for_part(pname, has_lyr)
 
         if eff_mode == "focus" and part_index is not None:
-            weight = 1.15 if p_idx == part_index else 0.28
+            weight = 1.15 if p_idx == part_index else 0.25
         else:
             weight = profile["gain"]
 
@@ -305,36 +328,88 @@ def synthesize_score_audio(
         gain_l = weight * math.sqrt(0.5 * (1.0 - pan))
         gain_r = weight * math.sqrt(0.5 * (1.0 + pan))
 
-        part_buf = np.zeros(total_samples, dtype=np.float32)
-        for el in flat_notes:
-            # Saltar continuaciones de ligadura de prolongación (se suman en el ataque si es necesario)
-            if el.tie is not None and el.tie.type in ("stop", "continue"):
-                continue
-            start_s = float(el.offset) * sec_per_ql
-            dur_ql = float(el.duration.quarterLength)
-            if dur_ql <= 0:
-                continue
-            dur_s = max(0.06, dur_ql * sec_per_ql)
-            i0 = round(start_s * SR)
-            if i0 >= total_samples:
-                continue
+        part_buf: np.ndarray | None = None
+        cache_file: Path | None = None
+        if eff_engine == "diffsinger" and is_vocal and part_cache_dir is not None:
+            cache_file = part_cache_dir / f"{xml_path.stem}_p{p_idx}_ds_b{round(bpm)}.npy"
+            if cache_file.is_file() and cache_file.stat().st_mtime >= xml_mtime:
+                try:
+                    cached = np.load(str(cache_file))
+                    if len(cached) == total_samples:
+                        part_buf = cached.astype(np.float32, copy=False)
+                except (OSError, ValueError):
+                    part_buf = None
 
-            syl = str(el.lyrics[0].text or "") if getattr(el, "lyrics", None) else ""
-            if isinstance(el, note.Note):
-                midi_val = float(el.pitch.midi)
-                seg = _synth_vocal_note(midi_val, dur_s, syl, profile, rng) if is_vocal else _synth_instrument_note(midi_val, dur_s)
-            elif isinstance(el, chord.Chord):
-                seg = np.zeros(max(64, round(dur_s * SR)), dtype=np.float32)
-                for n_obj in el.notes:
-                    m_v = float(n_obj.pitch.midi)
-                    sub = _synth_vocal_note(m_v, dur_s, syl, profile, rng) if is_vocal else _synth_instrument_note(m_v, dur_s)
-                    seg[: len(sub)] += sub[: len(seg)]
-                seg /= max(1.0, math.sqrt(len(el.notes)))
+        if part_buf is None:
+            if eff_engine == "diffsinger" and is_vocal:
+                vocal_events: list[tuple[float, float, float, str]] = []
+                for el in flat_notes:
+                    if el.tie is not None and el.tie.type in ("stop", "continue"):
+                        continue
+                    dur_ql = float(el.duration.quarterLength)
+                    if dur_ql <= 0:
+                        continue
+                    start_s = float(el.offset) * sec_per_ql
+                    dur_s = max(0.06, dur_ql * sec_per_ql)
+                    syl = str(el.lyrics[0].text or "") if getattr(el, "lyrics", None) else ""
+                    if isinstance(el, note.Note):
+                        midi_val = float(el.pitch.midi)
+                    elif isinstance(el, chord.Chord) and el.notes:
+                        # En un divisi coral breve, tomar la nota superior para la línea melódica
+                        midi_val = float(max(n_obj.pitch.midi for n_obj in el.notes))
+                    else:
+                        continue
+                    vocal_events.append((start_s, dur_s, midi_val, syl))
+
+                part_buf = synthesize_vocal_track_diffsinger(
+                    vocal_events,
+                    total_samples,
+                    part_name=pname,
+                    steps=8,
+                )
+                if cache_file is not None:
+                    try:
+                        np.save(str(cache_file), part_buf)
+                    except OSError:
+                        cache_file = None
             else:
-                continue
+                part_buf = np.zeros(total_samples, dtype=np.float32)
+                for el in flat_notes:
+                    if el.tie is not None and el.tie.type in ("stop", "continue"):
+                        continue
+                    start_s = float(el.offset) * sec_per_ql
+                    dur_ql = float(el.duration.quarterLength)
+                    if dur_ql <= 0:
+                        continue
+                    dur_s = max(0.06, dur_ql * sec_per_ql)
+                    i0 = round(start_s * sr)
+                    if i0 >= total_samples:
+                        continue
 
-            i1 = min(total_samples, i0 + len(seg))
-            part_buf[i0:i1] += seg[: i1 - i0]
+                    syl = str(el.lyrics[0].text or "") if getattr(el, "lyrics", None) else ""
+                    if isinstance(el, note.Note):
+                        midi_val = float(el.pitch.midi)
+                        seg = (
+                            _synth_vocal_note(midi_val, dur_s, syl, profile, rng)
+                            if is_vocal
+                            else _synth_instrument_note(midi_val, dur_s, sr=sr)
+                        )
+                    elif isinstance(el, chord.Chord):
+                        seg = np.zeros(max(64, round(dur_s * sr)), dtype=np.float32)
+                        for n_obj in el.notes:
+                            m_v = float(n_obj.pitch.midi)
+                            sub = (
+                                _synth_vocal_note(m_v, dur_s, syl, profile, rng)
+                                if is_vocal
+                                else _synth_instrument_note(m_v, dur_s, sr=sr)
+                            )
+                            seg[: len(sub)] += sub[: len(seg)]
+                        seg /= max(1.0, math.sqrt(len(el.notes)))
+                    else:
+                        continue
+
+                    i1 = min(total_samples, i0 + len(seg))
+                    part_buf[i0:i1] += seg[: i1 - i0]
 
         mix_l += part_buf * gain_l
         mix_r += part_buf * gain_r
@@ -352,7 +427,7 @@ def synthesize_score_audio(
     with wave.open(wav_buf, "wb") as wf:
         wf.setnchannels(2)
         wf.setsampwidth(2)
-        wf.setframerate(SR)
+        wf.setframerate(sr)
         wf.writeframes(stereo.tobytes())
     wav_bytes = wav_buf.getvalue()
 
