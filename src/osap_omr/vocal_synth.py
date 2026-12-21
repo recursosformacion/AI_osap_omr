@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 from music21 import chord, converter, note, stream, tempo
 
-from .diffsinger_onnx import DS_SR, is_diffsinger_available, synthesize_vocal_track_diffsinger
+from .diffsinger_onnx import DS_SR, detect_lyrics_language, is_diffsinger_available, synthesize_vocal_track_diffsinger
 
 SR = 22050  # 22.05 kHz para modo ligero por formantes
 
@@ -305,6 +305,14 @@ def synthesize_score_audio(
     if part_cache_dir is not None:
         part_cache_dir.mkdir(parents=True, exist_ok=True)
 
+    # Detectar el idioma global de la partitura con las letras de todas las voces
+    all_score_syls: list[str] = []
+    for p_item in parts:
+        for el in p_item.recurse().notes:
+            if getattr(el, "lyrics", None):
+                all_score_syls.append(str(el.lyrics[0].text or ""))
+    detected_lang = detect_lyrics_language(all_score_syls)
+
     for p_idx, p in enumerate(parts, start=1):
         if eff_mode == "solo" and part_index is not None and p_idx != part_index:
             continue
@@ -331,7 +339,7 @@ def synthesize_score_audio(
         part_buf: np.ndarray | None = None
         cache_file: Path | None = None
         if eff_engine == "diffsinger" and is_vocal and part_cache_dir is not None:
-            cache_file = part_cache_dir / f"{xml_path.stem}_p{p_idx}_ds3_b{round(bpm)}.npy"
+            cache_file = part_cache_dir / f"{xml_path.stem}_p{p_idx}_ds4_{detected_lang}_b{round(bpm)}.npy"
             if cache_file.is_file() and cache_file.stat().st_mtime >= xml_mtime:
                 try:
                     cached = np.load(str(cache_file))
@@ -366,6 +374,7 @@ def synthesize_score_audio(
                     total_samples,
                     part_name=pname,
                     steps=5,
+                    lang=detected_lang,
                 )
                 if cache_file is not None:
                     try:

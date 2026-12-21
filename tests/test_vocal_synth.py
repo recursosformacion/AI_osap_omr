@@ -8,7 +8,13 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from music21 import key, meter, note, stream
 
-from osap_omr.diffsinger_onnx import gender_for_part_name, is_diffsinger_available, syllable_to_es_phonemes
+from osap_omr.diffsinger_onnx import (
+    detect_lyrics_language,
+    gender_for_part_name,
+    is_diffsinger_available,
+    syllable_to_es_phonemes,
+    syllable_to_phonemes,
+)
 from osap_omr.server import create_app
 from osap_omr.vocal_synth import _parse_syllable_phonetics, list_synth_parts, synthesize_score_audio
 
@@ -51,6 +57,10 @@ def test_diffsinger_phonemizer_and_gender() -> None:
     assert syllable_to_es_phonemes("nyo") == ["es/nJ", "es/o"]
     assert syllable_to_es_phonemes("ça") == ["es/s", "es/a"]
     assert syllable_to_es_phonemes("quí") == ["es/k", "es/i"]
+    assert syllable_to_phonemes("jo", lang="ca") == ["ca/dj", "ca/o"]
+    assert syllable_to_phonemes("llun", lang="ca") == ["ca/ly", "ca/u", "ca/n"]
+    assert detect_lyrics_language(["No", "us", "a", "llun", "yeu", "il", "lu", "sions", "que", "m'en", "dol", "ci", "ren"]) == "ca"
+    assert detect_lyrics_language(["Ky", "ri", "e", "e", "lei", "son", "Do", "mi", "ne"]) == "la"
     assert gender_for_part_name("Soprano") < 0.0
     assert gender_for_part_name("Bajo") < gender_for_part_name("Soprano")
 
