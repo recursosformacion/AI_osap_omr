@@ -36,6 +36,7 @@ from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
 from osap_omr.unroll_repeats import unroll_musicxml
 from osap_omr.visual_verify import run_visual_verification
+from osap_omr.vocal_synth import list_synth_parts, synthesize_score_audio
 
 
 @dataclass
@@ -168,10 +169,11 @@ class OmrJobManager:
             stem = Path(st.filename).stem
             edited_path = job_dir / f"{stem}_edited.musicxml"
             edited_path.write_bytes(xml_bytes)
-            # Invalidar PDF y despliegues previos para que se regeneren con la versión editada
+            # Invalidar PDF, despliegues y audios previos para que se regeneren con la versión editada
             (job_dir / f"{stem}_rendered.pdf").unlink(missing_ok=True)
             (job_dir / f"{stem}_unrolled.musicxml").unlink(missing_ok=True)
             (job_dir / f"{stem}_unrolled.pdf").unlink(missing_ok=True)
+            shutil.rmtree(job_dir / "audio", ignore_errors=True)
             st.musicxml_path = str(edited_path)
             st.edited = True
             return st
@@ -579,6 +581,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             (job_dir / f"{stem}_rendered.pdf").unlink(missing_ok=True)
             (job_dir / f"{stem}_unrolled.musicxml").unlink(missing_ok=True)
             (job_dir / f"{stem}_unrolled.pdf").unlink(missing_ok=True)
+            shutil.rmtree(job_dir / "audio", ignore_errors=True)
             state.musicxml_path = str(dst_xml)
             state.edited = True
         return res
@@ -630,6 +633,57 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             media_type="application/pdf",
             filename=f"{stem}_entera.pdf",
         )
+
+    @app.get("/v1/jobs/{job_id}/audio/parts")
+    def get_audio_parts(job_id: str) -> dict[str, Any]:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        parts = list_synth_parts(Path(state.musicxml_path))
+        return {"parts": [asdict(p) for p in parts]}
+
+    @app.get("/v1/jobs/{job_id}/audio")
+    def get_job_audio(
+        job_id: str,
+        mode: Annotated[str, Query()] = "tutti",
+        part_index: Annotated[int | None, Query(ge=1)] = None,
+        unrolled: Annotated[bool, Query()] = False,
+        audio_format: Annotated[str, Query(alias="format")] = "mp3",
+        bpm: Annotated[float | None, Query(ge=30.0, le=220.0)] = None,
+    ) -> FileResponse:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        src_xml = Path(state.musicxml_path)
+        stem = Path(state.filename).stem
+        job_dir = manager.work_root / job_id
+
+        if unrolled:
+            unrolled_xml = job_dir / f"{stem}_unrolled.musicxml"
+            if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
+                unroll_musicxml(src_xml, unrolled_xml)
+            src_xml = unrolled_xml
+
+        fmt = "wav" if audio_format.strip().lower() == "wav" else "mp3"
+        tag = f"{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
+        target = job_dir / "audio" / f"{stem}_{tag}.{fmt}"
+        if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
+            try:
+                actual = synthesize_score_audio(
+                    src_xml,
+                    target,
+                    mode=mode,
+                    part_index=part_index,
+                    audio_format=fmt,
+                    bpm_override=bpm,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"Error sintetizando audio: {exc}") from exc
+        else:
+            actual = target
+
+        media = "audio/mpeg" if actual.suffix.lower() == ".mp3" else "audio/wav"
+        return FileResponse(str(actual), media_type=media, filename=actual.name)
 
     @app.post("/v1/unroll")
     async def unroll_endpoint(file: Annotated[UploadFile, File(...)]) -> FileResponse:
