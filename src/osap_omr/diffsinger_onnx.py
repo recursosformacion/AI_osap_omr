@@ -50,6 +50,8 @@ def is_diffsinger_available(model_dir: Path | None = None) -> bool:
     base = model_dir or default_chiaki_dir()
     return (
         (base / "files" / "acoustic.onnx").is_file()
+        and (base / "files" / "linguistic-variance.onnx").is_file()
+        and (base / "files" / "variance.onnx").is_file()
         and (base / "dsvocoder" / "chiaki_vocoder_2026.12.1.onnx").is_file()
         and (base / "files" / "phonemes.json").is_file()
         and (base / "embeds" / "chiaki.emb").is_file()
@@ -166,6 +168,12 @@ class _ChiakiRunner:
         self.spk_emb: np.ndarray = np.frombuffer(
             (model_dir / "embeds" / "chiaki.emb").read_bytes(), dtype=np.float32
         ).copy()
+        self.ling_var = ort.InferenceSession(
+            str(model_dir / "files" / "linguistic-variance.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
+        )
+        self.variance = ort.InferenceSession(
+            str(model_dir / "files" / "variance.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
+        )
         self.acoustic = ort.InferenceSession(
             str(model_dir / "files" / "acoustic.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
         )
@@ -262,23 +270,46 @@ class _ChiakiRunner:
 
         n_frames = sum(durs)
         f0 = np.concatenate(f0_frames)[:n_frames].reshape(1, n_frames).astype(np.float32)
+        pitch_midi = (69.0 + 12.0 * np.log2(np.maximum(f0, 40.0) / 440.0)).astype(np.float32)
         spk = np.broadcast_to(self.spk_emb.reshape(1, 1, 384), (1, n_frames, 384)).copy()
 
-        feeds: dict[str, Any] = {
-            "tokens": np.array([tokens], dtype=np.int64),
-            "languages": np.array([langs], dtype=np.int64),
-            "durations": np.array([durs], dtype=np.int64),
-            "f0": f0,
-            "tension": np.zeros((1, n_frames), dtype=np.float32),
-            "breathiness": np.zeros((1, n_frames), dtype=np.float32),
-            "gender": np.full((1, n_frames), float(gender), dtype=np.float32),
-            "velocity": np.ones((1, n_frames), dtype=np.float32),
-            "spk_embed": spk,
-            "depth": np.array(DS_MAX_DEPTH, dtype=np.float32),
-            "steps": np.array(max(4, int(steps)), dtype=np.int64),
-        }
+        tokens_arr = np.array([tokens], dtype=np.int64)
+        langs_arr = np.array([langs], dtype=np.int64)
+        durs_arr = np.array([durs], dtype=np.int64)
 
         with self._lock:
+            # Predecir curvas reales de breathiness (dB, típicamente -34..-20 dB) y tension
+            # mediante linguistic-variance + variance.onnx (sin esto breathiness=0 dB genera ruido)
+            enc_out, _ = self.ling_var.run(
+                None,
+                {"tokens": tokens_arr, "languages": langs_arr, "ph_dur": durs_arr},
+            )
+            br_pred, tn_pred = self.variance.run(
+                None,
+                {
+                    "encoder_out": enc_out,
+                    "ph_dur": durs_arr,
+                    "pitch": pitch_midi,
+                    "breathiness": np.zeros((1, n_frames), dtype=np.float32),
+                    "tension": np.zeros((1, n_frames), dtype=np.float32),
+                    "retake": np.ones((1, n_frames, 2), dtype=bool),
+                    "spk_embed": spk,
+                    "steps": np.array(6, dtype=np.int64),
+                },
+            )
+            feeds: dict[str, Any] = {
+                "tokens": tokens_arr,
+                "languages": langs_arr,
+                "durations": durs_arr,
+                "f0": f0,
+                "tension": tn_pred.astype(np.float32, copy=False),
+                "breathiness": br_pred.astype(np.float32, copy=False),
+                "gender": np.full((1, n_frames), float(gender), dtype=np.float32),
+                "velocity": np.ones((1, n_frames), dtype=np.float32),
+                "spk_embed": spk,
+                "depth": np.array(DS_MAX_DEPTH, dtype=np.float32),
+                "steps": np.array(max(4, int(steps)), dtype=np.int64),
+            }
             mel = self.acoustic.run(None, feeds)[0]
             wav = self.vocoder.run(None, {"mel": mel, "f0": f0})[0]
 

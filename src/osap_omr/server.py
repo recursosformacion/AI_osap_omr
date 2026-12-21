@@ -678,7 +678,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             if engine.strip().lower() == "formant"
             else ("diffsinger" if is_diffsinger_available() else "formant")
         )
-        tag = f"{eff_eng}_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
+        tag = f"{eff_eng}2_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
         target = job_dir / "audio" / f"{stem}_{tag}.{fmt}"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
