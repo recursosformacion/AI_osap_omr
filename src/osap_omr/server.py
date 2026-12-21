@@ -36,6 +36,7 @@ from osap_omr.measure_editor import read_measure_events, update_measure_events
 from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
+from osap_omr.score_review import review_musicxml
 from osap_omr.score_viewer import build_synced_score_svg
 from osap_omr.unroll_repeats import unroll_musicxml
 from osap_omr.visual_verify import run_visual_verification
@@ -820,6 +821,19 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             return build_synced_score_svg(src_xml, bpm_override=bpm)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"No se pudo renderizar la partitura SVG: {exc}") from exc
+
+    @app.get("/v1/jobs/{job_id}/review")
+    def get_job_review(
+        job_id: str,
+        classical_counterpoint: Annotated[bool, Query()] = False,
+    ) -> dict[str, Any]:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        try:
+            return review_musicxml(Path(state.musicxml_path), classical_counterpoint=classical_counterpoint)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudo revisar la partitura: {exc}") from exc
 
     @app.post("/v1/unroll")
     async def unroll_endpoint(file: Annotated[UploadFile, File(...)]) -> FileResponse:
