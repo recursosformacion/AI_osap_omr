@@ -34,6 +34,7 @@ from osap_omr.measure_editor import read_measure_events, update_measure_events
 from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
+from osap_omr.unroll_repeats import unroll_musicxml
 from osap_omr.visual_verify import run_visual_verification
 
 
@@ -167,8 +168,10 @@ class OmrJobManager:
             stem = Path(st.filename).stem
             edited_path = job_dir / f"{stem}_edited.musicxml"
             edited_path.write_bytes(xml_bytes)
-            # Invalidar PDF renderizado previo para que se regenere con la versión editada
+            # Invalidar PDF y despliegues previos para que se regeneren con la versión editada
             (job_dir / f"{stem}_rendered.pdf").unlink(missing_ok=True)
+            (job_dir / f"{stem}_unrolled.musicxml").unlink(missing_ok=True)
+            (job_dir / f"{stem}_unrolled.pdf").unlink(missing_ok=True)
             st.musicxml_path = str(edited_path)
             st.edited = True
             return st
@@ -574,9 +577,85 @@ def create_app(work_root: Path | None = None) -> FastAPI:
 
         with manager._lock:
             (job_dir / f"{stem}_rendered.pdf").unlink(missing_ok=True)
+            (job_dir / f"{stem}_unrolled.musicxml").unlink(missing_ok=True)
+            (job_dir / f"{stem}_unrolled.pdf").unlink(missing_ok=True)
             state.musicxml_path = str(dst_xml)
             state.edited = True
         return res
+
+    @app.get("/v1/jobs/{job_id}/unrolled-musicxml")
+    def get_unrolled_musicxml(job_id: str) -> FileResponse:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        src_xml = Path(state.musicxml_path)
+        stem = Path(state.filename).stem
+        out_xml = manager.work_root / job_id / f"{stem}_unrolled.musicxml"
+        try:
+            summary = unroll_musicxml(src_xml, out_xml)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudieron desplegar las repeticiones: {exc}") from exc
+        return FileResponse(
+            str(out_xml),
+            media_type="application/xml; charset=utf-8",
+            filename=f"{stem}_entera.musicxml",
+            headers={
+                "X-Unroll-Original-Measures": str(summary.original_measures),
+                "X-Unroll-Expanded-Measures": str(summary.expanded_measures),
+                "X-Unroll-Changed": "1" if summary.changed else "0",
+            },
+        )
+
+    @app.get("/v1/jobs/{job_id}/unrolled-pdf")
+    def get_unrolled_pdf(job_id: str) -> FileResponse:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        src_xml = Path(state.musicxml_path)
+        stem = Path(state.filename).stem
+        unrolled_xml = manager.work_root / job_id / f"{stem}_unrolled.musicxml"
+        out_pdf = manager.work_root / job_id / f"{stem}_unrolled.pdf"
+        if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
+            try:
+                unroll_musicxml(src_xml, unrolled_xml)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"No se pudieron desplegar repeticiones: {exc}") from exc
+        if not out_pdf.is_file() or out_pdf.stat().st_mtime < unrolled_xml.stat().st_mtime:
+            try:
+                render_musicxml_to_pdf(unrolled_xml, out_pdf)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"No se pudo generar el PDF entero: {exc}") from exc
+        return FileResponse(
+            str(out_pdf),
+            media_type="application/pdf",
+            filename=f"{stem}_entera.pdf",
+        )
+
+    @app.post("/v1/unroll")
+    async def unroll_endpoint(file: Annotated[UploadFile, File(...)]) -> FileResponse:
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="MusicXML vacío")
+        work_dir = manager.work_root / f"unroll_{uuid.uuid4().hex[:12]}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        src_name = Path(file.filename or "score.musicxml").name
+        src_path = work_dir / src_name
+        src_path.write_bytes(data)
+        out_path = work_dir / f"{src_path.stem}_entera.musicxml"
+        try:
+            summary = unroll_musicxml(src_path, out_path)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"No se pudo desplegar la partitura: {exc}") from exc
+        return FileResponse(
+            str(out_path),
+            media_type="application/xml; charset=utf-8",
+            filename=out_path.name,
+            headers={
+                "X-Unroll-Original-Measures": str(summary.original_measures),
+                "X-Unroll-Expanded-Measures": str(summary.expanded_measures),
+                "X-Unroll-Changed": "1" if summary.changed else "0",
+            },
+        )
 
     @app.get("/v1/jobs/{job_id}/pdf")
     def get_pdf(job_id: str) -> FileResponse:

@@ -257,7 +257,11 @@ def render_musicxml_to_pdf(xml_path: Path, out_pdf_path: Path) -> Path:
     """Renderiza cualquier MusicXML (original o editado en MuseEncore) a un PDF limpio multipágina."""
     import verovio
 
-    tk = verovio.toolkit()
+    verovio.enableLog(verovio.LOG_OFF)
+    tk = verovio.toolkit(False)
+    res_dir = Path(verovio.__file__).resolve().parent / "data"
+    if res_dir.is_dir():
+        tk.setResourcePath(str(res_dir))
     tk.setOptions(
         {
             "pageWidth": 2100,
