@@ -207,7 +207,7 @@ class OmrJobManager:
         if not xml_candidates:
             return None
         xml_path = max(xml_candidates, key=lambda p: p.stat().st_mtime)
-        diff_candidates = list(job_dir.glob("*_visual_diff.html"))
+        diff_candidates = list(job_dir.glob("*visual_diff.html"))
         diff_path = str(diff_candidates[0]) if diff_candidates else None
         pdf_candidates = list(job_dir.glob("*.pdf"))
         orig_name = (
