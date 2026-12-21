@@ -28,7 +28,6 @@ from PIL import Image
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
 from osap_omr.deep_study import assess_deep_study, render_musicxml_to_pdf, run_deep_study_on_job
-from osap_omr.diffsinger_onnx import is_diffsinger_available
 from osap_omr.engines import run_engine_batch
 from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
 from osap_omr.measure_editor import read_measure_events, update_measure_events
@@ -37,7 +36,7 @@ from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
 from osap_omr.unroll_repeats import unroll_musicxml
 from osap_omr.visual_verify import run_visual_verification
-from osap_omr.vocal_synth import list_synth_parts, synthesize_score_audio
+from osap_omr.vocal_synth import is_fluidsynth_available, list_synth_parts, synthesize_score_audio
 
 
 @dataclass
@@ -641,12 +640,11 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
             raise HTTPException(status_code=404, detail="MusicXML no disponible")
         parts = list_synth_parts(Path(state.musicxml_path))
-        ds_ok = is_diffsinger_available()
+        fs_ok = is_fluidsynth_available()
         return {
             "parts": [asdict(p) for p in parts],
-            "diffsinger_available": ds_ok,
-            "default_engine": "diffsinger" if ds_ok else "formant",
-            "credit": "Vocal: CHiAKi (DiffSinger)" if ds_ok else None,
+            "fluidsynth_available": fs_ok,
+            "default_engine": "fluidsynth" if fs_ok else "formant",
         }
 
     @app.get("/v1/jobs/{job_id}/audio")
@@ -676,9 +674,9 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         eff_eng = (
             "formant"
             if engine.strip().lower() == "formant"
-            else ("diffsinger" if is_diffsinger_available() else "formant")
+            else ("fluidsynth" if is_fluidsynth_available() else "formant")
         )
-        tag = f"{eff_eng}4_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
+        tag = f"{eff_eng}_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
         target = job_dir / "audio" / f"{stem}_{tag}.{fmt}"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
@@ -690,7 +688,6 @@ def create_app(work_root: Path | None = None) -> FastAPI:
                     audio_format=fmt,
                     bpm_override=bpm,
                     engine=eff_eng,
-                    part_cache_dir=job_dir / "audio" / "parts",
                 )
             except Exception as exc:
                 raise HTTPException(status_code=500, detail=f"Error sintetizando audio: {exc}") from exc
@@ -698,10 +695,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             actual = target
 
         media = "audio/mpeg" if actual.suffix.lower() == ".mp3" else "audio/wav"
-        headers = {"X-Vocal-Engine": eff_eng}
-        if eff_eng == "diffsinger":
-            headers["X-Vocal-Credit"] = "Vocal: CHiAKi (DiffSinger)"
-        return FileResponse(str(actual), media_type=media, filename=actual.name, headers=headers)
+        return FileResponse(str(actual), media_type=media, filename=actual.name, headers={"X-Vocal-Engine": eff_eng})
 
     @app.post("/v1/unroll")
     async def unroll_endpoint(file: Annotated[UploadFile, File(...)]) -> FileResponse:

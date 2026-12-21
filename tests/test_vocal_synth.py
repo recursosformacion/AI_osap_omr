@@ -8,15 +8,13 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from music21 import key, meter, note, stream
 
-from osap_omr.diffsinger_onnx import (
-    detect_lyrics_language,
-    gender_for_part_name,
-    is_diffsinger_available,
-    syllable_to_es_phonemes,
-    syllable_to_phonemes,
-)
 from osap_omr.server import create_app
-from osap_omr.vocal_synth import _parse_syllable_phonetics, list_synth_parts, synthesize_score_audio
+from osap_omr.vocal_synth import (
+    _parse_syllable_phonetics,
+    is_fluidsynth_available,
+    list_synth_parts,
+    synthesize_score_audio,
+)
 
 
 def _make_satb_with_lyrics(path: Path) -> Path:
@@ -50,19 +48,6 @@ def test_phonemizer_catalan_spanish() -> None:
     assert _parse_syllable_phonetics("llun")[1] == "u"
     assert _parse_syllable_phonetics("Boi")[1] == "o"
     assert _parse_syllable_phonetics("sen")[2] == "n"
-
-
-def test_diffsinger_phonemizer_and_gender() -> None:
-    assert syllable_to_es_phonemes("llun") == ["es/lh", "es/u", "es/n"]
-    assert syllable_to_es_phonemes("nyo") == ["es/nJ", "es/o"]
-    assert syllable_to_es_phonemes("ça") == ["es/s", "es/a"]
-    assert syllable_to_es_phonemes("quí") == ["es/k", "es/i"]
-    assert syllable_to_phonemes("jo", lang="ca") == ["ca/dj", "ca/o"]
-    assert syllable_to_phonemes("llun", lang="ca") == ["ca/ly", "ca/u", "ca/n"]
-    assert detect_lyrics_language(["No", "us", "a", "llun", "yeu", "il", "lu", "sions", "que", "m'en", "dol", "ci", "ren"]) == "ca"
-    assert detect_lyrics_language(["Ky", "ri", "e", "e", "lei", "son", "Do", "mi", "ne"]) == "la"
-    assert gender_for_part_name("Soprano") < 0.0
-    assert gender_for_part_name("Bajo") < gender_for_part_name("Soprano")
 
 
 def test_synthesize_satb_wav_and_http_endpoints(tmp_path: Path) -> None:
@@ -107,15 +92,14 @@ def test_synthesize_satb_wav_and_http_endpoints(tmp_path: Path) -> None:
     assert r_audio.headers["content-type"].startswith("audio/wav")
     assert r_audio.content[:4] == b"RIFF"
 
-    if is_diffsinger_available():
-        ds_out = synthesize_score_audio(
+    if is_fluidsynth_available():
+        fs_out = synthesize_score_audio(
             xml_path,
-            tmp_path / "soprano_ds.wav",
-            mode="solo",
+            tmp_path / "soprano_fs.wav",
+            mode="focus",
             part_index=1,
             audio_format="wav",
-            engine="diffsinger",
-            part_cache_dir=tmp_path / "part_cache",
+            engine="fluidsynth",
         )
-        assert ds_out.is_file() and ds_out.read_bytes()[:4] == b"RIFF"
-        assert ds_out.stat().st_size > 100000
+        assert fs_out.is_file() and fs_out.read_bytes()[:4] == b"RIFF"
+        assert fs_out.stat().st_size > 100000
