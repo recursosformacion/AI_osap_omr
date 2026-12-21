@@ -25,15 +25,15 @@ DS_FPS = DS_SR / DS_HOP  # 86.1328125 frames/s
 DS_MAX_DEPTH = 0.3
 
 # Desplazamiento de formantes (`gender` = key_shift en semitonos, rango CHiAKi [-12, +5])
-# Negativo = timbre más grave/masculino; positivo = más agudo/femenino
+# Negativo = timbre más adulto/cálido/grave; positivo = más agudo/infantil
 _GENDER_BY_ROLE: dict[str, float] = {
-    "soprano": 1.0,
-    "contralto": -1.5,
-    "alto": -1.5,
-    "tenor": -5.0,
-    "bajo": -8.0,
-    "bass": -8.0,
-    "voz": 0.0,
+    "soprano": -2.5,
+    "contralto": -4.5,
+    "alto": -4.5,
+    "tenor": -7.5,
+    "bajo": -10.5,
+    "bass": -10.5,
+    "voz": -2.5,
 }
 
 _VOWEL_PH = frozenset({"es/a", "es/e", "es/i", "es/o", "es/u"})
@@ -50,8 +50,6 @@ def is_diffsinger_available(model_dir: Path | None = None) -> bool:
     base = model_dir or default_chiaki_dir()
     return (
         (base / "files" / "acoustic.onnx").is_file()
-        and (base / "files" / "linguistic-variance.onnx").is_file()
-        and (base / "files" / "variance.onnx").is_file()
         and (base / "dsvocoder" / "chiaki_vocoder_2026.12.1.onnx").is_file()
         and (base / "files" / "phonemes.json").is_file()
         and (base / "embeds" / "chiaki.emb").is_file()
@@ -159,7 +157,8 @@ class _ChiakiRunner:
         ort.set_default_logger_severity(3)
         opts = ort.SessionOptions()
         cores = os.cpu_count() or 2
-        opts.intra_op_num_threads = max(1, min(6, cores - 1 if cores >= 4 else cores))
+        # Usar solo núcleos físicos (cores // 2) para evitar contención HyperThreading en Conv1D
+        opts.intra_op_num_threads = max(1, min(4, cores // 2 if cores >= 4 else cores))
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
@@ -168,12 +167,6 @@ class _ChiakiRunner:
         self.spk_emb: np.ndarray = np.frombuffer(
             (model_dir / "embeds" / "chiaki.emb").read_bytes(), dtype=np.float32
         ).copy()
-        self.ling_var = ort.InferenceSession(
-            str(model_dir / "files" / "linguistic-variance.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
-        )
-        self.variance = ort.InferenceSession(
-            str(model_dir / "files" / "variance.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
-        )
         self.acoustic = ort.InferenceSession(
             str(model_dir / "files" / "acoustic.onnx"), sess_options=opts, providers=["CPUExecutionProvider"]
         )
@@ -188,10 +181,10 @@ class _ChiakiRunner:
         self,
         notes: list[tuple[float, float, float, str]],  # (start_s, dur_s, midi, syllable)
         *,
-        gender: float = 0.0,
-        steps: int = 10,
+        gender: float = -2.5,
+        steps: int = 5,
     ) -> tuple[float, np.ndarray]:
-        """Sintetiza una frase vocal continua y devuelve `(start_s, waveform_44k)`."""
+        """Sintetiza una frase vocal continua (legato coral) y devuelve `(start_s, waveform_44k)`."""
         if not notes:
             return 0.0, np.zeros(0, dtype=np.float32)
 
@@ -203,20 +196,33 @@ class _ChiakiRunner:
         langs: list[int] = [0]
         durs: list[int] = [6]  # breve silencio inicial (~70ms)
         f0_frames: list[np.ndarray] = [np.full(6, _midi_to_hz(notes[0][2]), dtype=np.float32)]
+        br_frames: list[np.ndarray] = [np.full(6, -48.0, dtype=np.float32)]
+        tn_frames: list[np.ndarray] = [np.full(6, 0.0, dtype=np.float32)]
 
         cursor_s = phrase_start
         last_midi = notes[0][2]
 
-        for start_s, dur_s, midi, syl in notes:
-            # Silencio intermedio si hay hueco > 40ms
+        for idx_n, (start_s, dur_s, midi, syl) in enumerate(notes):
+            # Legato coral: solo insertar SP (respiración/silencio) en pausas reales >= 0.22s.
+            # En huecos menores se prolonga la nota anterior para evitar soplidos entre sílabas.
             gap_s = start_s - cursor_s
-            if gap_s > 0.04:
-                gap_f = max(2, round(gap_s * DS_FPS))
+            if gap_s >= 0.22:
+                gap_f = max(4, round(gap_s * DS_FPS))
                 tokens.append(sp_id)
                 langs.append(0)
                 durs.append(gap_f)
                 f0_frames.append(np.full(gap_f, _midi_to_hz(last_midi), dtype=np.float32))
+                br_frames.append(np.full(gap_f, -48.0, dtype=np.float32))
+                tn_frames.append(np.full(gap_f, 0.0, dtype=np.float32))
                 cursor_s += gap_f / DS_FPS
+            elif gap_s > 0.0 and idx_n > 0:
+                extra_f = round(gap_s * DS_FPS)
+                if extra_f > 0:
+                    durs[-1] += extra_f
+                    f0_frames.append(np.full(extra_f, _midi_to_hz(last_midi), dtype=np.float32))
+                    br_frames.append(np.full(extra_f, -38.0, dtype=np.float32))
+                    tn_frames.append(np.full(extra_f, 2.6, dtype=np.float32))
+                    cursor_s += extra_f / DS_FPS
 
             note_f = max(5, round(dur_s * DS_FPS))
             # Mantener f0 en el rango óptimo de CHiAKi (G#2=44 .. G#5=80)
@@ -227,14 +233,13 @@ class _ChiakiRunner:
                 eff_midi -= 12.0
 
             phs = syllable_to_es_phonemes(syl)
-            # Repartir frames entre consonantes (~4-5 frames) y vocal núcleo (resto)
+            # Repartir frames entre consonantes (~3-4 frames) y vocal núcleo (resto)
             vowel_indices = [idx for idx, p in enumerate(phs) if p in _VOWEL_PH]
             main_v = vowel_indices[0] if vowel_indices else len(phs) - 1
             n_cons = len(phs) - 1
-            cons_f = min(5, max(2, (note_f - 3) // max(1, n_cons + 1))) if n_cons > 0 else 0
-            # Limitar consonantes a máximo 40% de la nota para no ahogar la vocal
-            if n_cons > 0 and cons_f * n_cons > int(note_f * 0.45):
-                cons_f = max(1, int(note_f * 0.45) // n_cons)
+            cons_f = min(4, max(2, (note_f - 3) // max(1, n_cons + 1))) if n_cons > 0 else 0
+            if n_cons > 0 and cons_f * n_cons > int(note_f * 0.40):
+                cons_f = max(1, int(note_f * 0.40) // n_cons)
             vowel_f = max(2, note_f - cons_f * n_cons)
 
             allocated = 0
@@ -244,6 +249,10 @@ class _ChiakiRunner:
                 tokens.append(p_id)
                 langs.append(es_lang)
                 durs.append(pf)
+                is_vow = p_name in _VOWEL_PH
+                # Curva coral limpia: baja breathiness (-38 dB vocal, -32 dB consonante) sin soplidos
+                br_frames.append(np.full(pf, -38.0 if is_vow else -32.0, dtype=np.float32))
+                tn_frames.append(np.full(pf, 2.8 if is_vow else 1.5, dtype=np.float32))
                 allocated += pf
 
             # Curva F0 suave con vibrato natural coral + portamento breve desde la nota anterior
@@ -251,9 +260,8 @@ class _ChiakiRunner:
             base_hz = _midi_to_hz(eff_midi)
             prev_hz = _midi_to_hz(last_midi)
             vib_env = np.clip((t_f - 0.16) / 0.22, 0.0, 1.0)
-            vib = 2.0 ** ((12.0 / 1200.0) * vib_env * np.sin(2.0 * math.pi * 5.3 * t_f))
+            vib = 2.0 ** ((11.0 / 1200.0) * vib_env * np.sin(2.0 * math.pi * 5.2 * t_f))
             f0_seg = (base_hz * vib).astype(np.float32)
-            # Transición suave de 3 frames desde la nota anterior
             glide = min(3, allocated)
             if glide > 1 and abs(eff_midi - last_midi) <= 12.0:
                 f0_seg[:glide] = np.linspace(prev_hz, f0_seg[glide - 1], glide, dtype=np.float32)
@@ -267,49 +275,30 @@ class _ChiakiRunner:
         langs.append(0)
         durs.append(8)
         f0_frames.append(np.full(8, _midi_to_hz(last_midi), dtype=np.float32))
+        br_frames.append(np.full(8, -48.0, dtype=np.float32))
+        tn_frames.append(np.full(8, 0.0, dtype=np.float32))
 
         n_frames = sum(durs)
         f0 = np.concatenate(f0_frames)[:n_frames].reshape(1, n_frames).astype(np.float32)
-        pitch_midi = (69.0 + 12.0 * np.log2(np.maximum(f0, 40.0) / 440.0)).astype(np.float32)
+        br = np.concatenate(br_frames)[:n_frames].reshape(1, n_frames).astype(np.float32)
+        tn = np.concatenate(tn_frames)[:n_frames].reshape(1, n_frames).astype(np.float32)
         spk = np.broadcast_to(self.spk_emb.reshape(1, 1, 384), (1, n_frames, 384)).copy()
 
-        tokens_arr = np.array([tokens], dtype=np.int64)
-        langs_arr = np.array([langs], dtype=np.int64)
-        durs_arr = np.array([durs], dtype=np.int64)
+        feeds: dict[str, Any] = {
+            "tokens": np.array([tokens], dtype=np.int64),
+            "languages": np.array([langs], dtype=np.int64),
+            "durations": np.array([durs], dtype=np.int64),
+            "f0": f0,
+            "tension": tn,
+            "breathiness": br,
+            "gender": np.full((1, n_frames), float(gender), dtype=np.float32),
+            "velocity": np.ones((1, n_frames), dtype=np.float32),
+            "spk_embed": spk,
+            "depth": np.array(DS_MAX_DEPTH, dtype=np.float32),
+            "steps": np.array(max(4, int(steps)), dtype=np.int64),
+        }
 
         with self._lock:
-            # Predecir curvas reales de breathiness (dB, típicamente -34..-20 dB) y tension
-            # mediante linguistic-variance + variance.onnx (sin esto breathiness=0 dB genera ruido)
-            enc_out, _ = self.ling_var.run(
-                None,
-                {"tokens": tokens_arr, "languages": langs_arr, "ph_dur": durs_arr},
-            )
-            br_pred, tn_pred = self.variance.run(
-                None,
-                {
-                    "encoder_out": enc_out,
-                    "ph_dur": durs_arr,
-                    "pitch": pitch_midi,
-                    "breathiness": np.zeros((1, n_frames), dtype=np.float32),
-                    "tension": np.zeros((1, n_frames), dtype=np.float32),
-                    "retake": np.ones((1, n_frames, 2), dtype=bool),
-                    "spk_embed": spk,
-                    "steps": np.array(6, dtype=np.int64),
-                },
-            )
-            feeds: dict[str, Any] = {
-                "tokens": tokens_arr,
-                "languages": langs_arr,
-                "durations": durs_arr,
-                "f0": f0,
-                "tension": tn_pred.astype(np.float32, copy=False),
-                "breathiness": br_pred.astype(np.float32, copy=False),
-                "gender": np.full((1, n_frames), float(gender), dtype=np.float32),
-                "velocity": np.ones((1, n_frames), dtype=np.float32),
-                "spk_embed": spk,
-                "depth": np.array(DS_MAX_DEPTH, dtype=np.float32),
-                "steps": np.array(max(4, int(steps)), dtype=np.int64),
-            }
             mel = self.acoustic.run(None, feeds)[0]
             wav = self.vocoder.run(None, {"mel": mel, "f0": f0})[0]
 

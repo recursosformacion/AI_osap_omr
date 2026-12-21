@@ -331,7 +331,7 @@ def synthesize_score_audio(
         part_buf: np.ndarray | None = None
         cache_file: Path | None = None
         if eff_engine == "diffsinger" and is_vocal and part_cache_dir is not None:
-            cache_file = part_cache_dir / f"{xml_path.stem}_p{p_idx}_ds2_b{round(bpm)}.npy"
+            cache_file = part_cache_dir / f"{xml_path.stem}_p{p_idx}_ds3_b{round(bpm)}.npy"
             if cache_file.is_file() and cache_file.stat().st_mtime >= xml_mtime:
                 try:
                     cached = np.load(str(cache_file))
@@ -365,7 +365,7 @@ def synthesize_score_audio(
                     vocal_events,
                     total_samples,
                     part_name=pname,
-                    steps=8,
+                    steps=5,
                 )
                 if cache_file is not None:
                     try:
