@@ -36,6 +36,7 @@ from osap_omr.measure_editor import read_measure_events, update_measure_events
 from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
+from osap_omr.score_viewer import build_synced_score_svg
 from osap_omr.unroll_repeats import unroll_musicxml
 from osap_omr.visual_verify import run_visual_verification
 from osap_omr.vocal_synth import is_fluidsynth_available, list_synth_parts, synthesize_score_audio
@@ -191,7 +192,42 @@ class OmrJobManager:
 
     def get(self, job_id: str) -> JobState | None:
         with self._lock:
-            return self._jobs.get(job_id)
+            st = self._jobs.get(job_id)
+            if st is not None:
+                return st
+        # Recuperación automática desde disco tras reinicios de osap-omr
+        job_dir = self.work_root / job_id
+        if not job_dir.is_dir():
+            return None
+        xml_candidates = (
+            list(job_dir.glob("*_edited.musicxml"))
+            + list(job_dir.glob("*_imported.musicxml"))
+            + list(job_dir.glob("*_assembled.musicxml"))
+        )
+        if not xml_candidates:
+            return None
+        xml_path = max(xml_candidates, key=lambda p: p.stat().st_mtime)
+        diff_candidates = list(job_dir.glob("*_visual_diff.html"))
+        diff_path = str(diff_candidates[0]) if diff_candidates else None
+        pdf_candidates = list(job_dir.glob("*.pdf"))
+        orig_name = (
+            pdf_candidates[0].name
+            if pdf_candidates and not pdf_candidates[0].name.endswith(("_rendered.pdf", "_unrolled.pdf"))
+            else xml_path.name.replace("_imported.musicxml", ".musicxml")
+            .replace("_edited.musicxml", ".musicxml")
+            .replace("_assembled.musicxml", ".pdf")
+        )
+        st = JobState(
+            job_id=job_id,
+            filename=orig_name,
+            status="ready",
+            musicxml_path=str(xml_path),
+            visual_diff_path=diff_path,
+            edited=xml_path.name.endswith("_edited.musicxml"),
+        )
+        with self._lock:
+            self._jobs[job_id] = st
+        return st
 
     def cancel(self, job_id: str) -> JobState | None:
         with self._lock:
@@ -762,6 +798,28 @@ def create_app(work_root: Path | None = None) -> FastAPI:
 
         media = "audio/mpeg" if actual.suffix.lower() == ".mp3" else "audio/wav"
         return FileResponse(str(actual), media_type=media, filename=actual.name, headers={"X-Vocal-Engine": eff_eng})
+
+    @app.get("/v1/jobs/{job_id}/score-svg")
+    def get_job_score_svg(
+        job_id: str,
+        unrolled: Annotated[bool, Query()] = False,
+        bpm: Annotated[float | None, Query(ge=30.0, le=220.0)] = None,
+    ) -> dict[str, Any]:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        src_xml = Path(state.musicxml_path)
+        stem = Path(state.filename).stem
+        job_dir = manager.work_root / job_id
+        if unrolled:
+            unrolled_xml = job_dir / f"{stem}_unrolled.musicxml"
+            if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
+                unroll_musicxml(src_xml, unrolled_xml)
+            src_xml = unrolled_xml
+        try:
+            return build_synced_score_svg(src_xml, bpm_override=bpm)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudo renderizar la partitura SVG: {exc}") from exc
 
     @app.post("/v1/unroll")
     async def unroll_endpoint(file: Annotated[UploadFile, File(...)]) -> FileResponse:
