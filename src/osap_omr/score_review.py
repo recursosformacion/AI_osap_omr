@@ -442,7 +442,10 @@ def review_musicxml(
     errors_n = sum(1 for f in findings if f.severity == "error")
     warnings_n = sum(1 for f in findings if f.severity == "warning")
     suggestions_n = sum(1 for f in findings if f.severity == "suggestion")
-    health_score = max(0, min(100, 100 - errors_n * 8 - warnings_n * 2))
+    total_bars = max(1, sum(part_measure_counts))
+    # Puntuación proporcional al tamaño de la obra (justa tanto en obras de 20 como de 300 compases)
+    penalty = ((errors_n * 3.0 + warnings_n * 0.6) / total_bars) * 100.0
+    health_score = max(0, min(100, round(100.0 - penalty)))
 
     return {
         "key": key_str,

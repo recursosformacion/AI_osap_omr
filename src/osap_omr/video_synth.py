@@ -1,0 +1,488 @@
+"""Generador de vídeos MP4 de ensayo coral sincronizados con partitura completa y cursor deslizante.
+
+Renderiza las páginas de la partitura en formato panorámico 16:9 (1280×720) con Verovio + resvg-py,
+resalta con una banda suave la cuerda elegida (manteniendo visibles todas las voces del coro),
+dibuja un cursor vertical sincronizado compás a compás y lo combina con el audio coral de FluidSynth
+en un MP4 H.264 + AAC listo para WhatsApp, móvil, YouTube o Chorus.
+
+Soporta tanto un vídeo individual (`focus`, `tutti`, `solo`) como un pack ZIP con todos los vídeos
+por cuerda de la partitura de una sola vez.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import resvg_py
+import verovio
+from music21 import converter, tempo
+from PIL import Image, ImageDraw, ImageFont
+
+from .vocal_synth import list_synth_parts, synthesize_score_audio
+
+VIDEO_W = 1280
+VIDEO_H = 720
+HEADER_H = 54
+BODY_H = VIDEO_H - HEADER_H
+VIDEO_FPS = 12
+
+_PATH_LINE_RE = re.compile(r"M\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+L\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)")
+
+
+@dataclass
+class _MeasureBox:
+    page_idx: int
+    measure_idx: int
+    measure_number: int
+    start_s: float
+    end_s: float
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+
+@dataclass
+class _StaffBox:
+    page_idx: int
+    staff_idx: int  # 1-based
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+
+def _detect_bpm(xml_path: Path, bpm_override: float | None) -> float:
+    if bpm_override and 30.0 <= bpm_override <= 220.0:
+        return float(bpm_override)
+    score = converter.parse(str(xml_path), forceSource=True)
+    for mm in score.recurse().getElementsByClass(tempo.MetronomeMark):
+        val = mm.getQuarterBPM()
+        if val and 30.0 <= float(val) <= 220.0:
+            return float(val)
+    return 88.0
+
+
+def _extract_measure_timings(xml_path: Path, bpm: float) -> list[tuple[int, float, float]]:
+    """Devuelve `[(measure_number, start_s, end_s), ...]` usando la misma base rítmica que FluidSynth."""
+    score = converter.parse(str(xml_path), forceSource=True)
+    parts = list(score.parts)
+    if not parts:
+        return []
+    sec_per_ql = 60.0 / bpm
+    out: list[tuple[int, float, float]] = []
+    for idx, m in enumerate(parts[0].getElementsByClass("Measure")):
+        start_ql = float(m.offset)
+        dur_ql = float(m.duration.quarterLength)
+        if dur_ql <= 0:
+            dur_ql = float(m.barDuration.quarterLength) if getattr(m, "barDuration", None) else 4.0
+        m_num = int(m.number) if isinstance(m.number, int) else idx + 1
+        out.append((m_num, start_ql * sec_per_ql, (start_ql + dur_ql) * sec_per_ql))
+    return out
+
+
+def _render_landscape_pages_and_boxes(
+    xml_path: Path,
+    timings: list[tuple[int, float, float]],
+) -> tuple[list[Image.Image], list[_MeasureBox], list[_StaffBox]]:
+    """Renderiza cada página de Verovio en 16:9 a `VIDEO_W × BODY_H` y extrae cajas de compases y pentagramas."""
+    verovio.enableLog(verovio.LOG_OFF)
+    data_dir = Path(verovio.__file__).resolve().parent / "data"
+    tk = verovio.toolkit(False)
+    if data_dir.is_dir():
+        tk.setResourcePath(str(data_dir))
+    tk.setOptions(
+        {
+            "pageWidth": 2200,
+            "pageHeight": 1140,
+            "scale": 44,
+            "pageMarginTop": 35,
+            "pageMarginBottom": 35,
+            "pageMarginLeft": 45,
+            "pageMarginRight": 45,
+            "adjustPageHeight": False,
+            "svgViewBox": True,
+            "footer": "none",
+            "header": "none",
+        }
+    )
+    tk.loadData(xml_path.read_text(encoding="utf-8", errors="ignore"))
+    n_pages = max(1, int(tk.getPageCount()))
+
+    page_images: list[Image.Image] = []
+    measure_boxes: list[_MeasureBox] = []
+    staff_boxes: list[_StaffBox] = []
+    m_cursor = 0
+
+    for p_idx in range(n_pages):
+        svg_str = tk.renderToSVG(p_idx + 1)
+        png_bytes = resvg_py.svg_to_bytes(svg_string=svg_str, width=VIDEO_W)
+        rgba = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+        # Ajustar al área útil (VIDEO_W × BODY_H) manteniendo relación de aspecto
+        scale = min(VIDEO_W / max(1, rgba.width), BODY_H / max(1, rgba.height))
+        new_w = max(1, round(rgba.width * scale))
+        new_h = max(1, round(rgba.height * scale))
+        resized = rgba.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (VIDEO_W, BODY_H), (255, 255, 255, 255))
+        off_x = (VIDEO_W - new_w) // 2
+        off_y = (BODY_H - new_h) // 2
+        canvas.alpha_composite(resized, (off_x, off_y))
+        page_images.append(canvas.convert("RGB"))
+
+        # Extraer viewBox interno de Verovio y las cajas exactas de cada <g class="measure"> y <g class="staff">
+        root = ET.fromstring(svg_str)
+        inner_vb = None
+        for el in root.iter():
+            if el is not root and el.tag.split("}")[-1] == "svg" and "viewBox" in el.attrib:
+                inner_vb = el.attrib["viewBox"]
+                break
+        vb_str = inner_vb or root.attrib.get("viewBox", "0 0 22000 11400")
+        vb_parts = [float(v) for v in vb_str.split()]
+        vb_w = vb_parts[2] if len(vb_parts) >= 4 and vb_parts[2] > 0 else 22000.0
+        vb_h = vb_parts[3] if len(vb_parts) >= 4 and vb_parts[3] > 0 else 11400.0
+
+        sx = new_w / vb_w
+        sy = new_h / vb_h
+
+        for el in root.iter():
+            if el.attrib.get("class") != "measure":
+                continue
+            staves = [c for c in el if c.attrib.get("class") == "staff"]
+            m_xs: list[float] = []
+            m_ys: list[float] = []
+            for s_idx, st_el in enumerate(staves, start=1):
+                s_xs: list[float] = []
+                s_ys: list[float] = []
+                for p_el in st_el.iter():
+                    if p_el.tag.split("}")[-1] != "path":
+                        continue
+                    d_attr = p_el.attrib.get("d", "")
+                    match = _PATH_LINE_RE.match(d_attr)
+                    if match:
+                        x1_v, y1_v, x2_v, y2_v = (float(match.group(k)) for k in (1, 2, 3, 4))
+                        # Solo líneas horizontales de pentagrama (y1 == y2 y longitud apreciable)
+                        if abs(y1_v - y2_v) < 5.0 and abs(x2_v - x1_v) > 80.0:
+                            s_xs.extend([x1_v, x2_v])
+                            s_ys.extend([y1_v, y2_v])
+                if s_xs and s_ys:
+                    m_xs.extend(s_xs)
+                    m_ys.extend(s_ys)
+                    staff_boxes.append(
+                        _StaffBox(
+                            page_idx=p_idx,
+                            staff_idx=s_idx,
+                            x0=off_x + round(min(s_xs) * sx),
+                            y0=off_y + round(min(s_ys) * sy) - 6,
+                            x1=off_x + round(max(s_xs) * sx),
+                            y1=off_y + round(max(s_ys) * sy) + 6,
+                        )
+                    )
+
+            if m_xs and m_ys and m_cursor < len(timings):
+                m_num, st_s, en_s = timings[m_cursor]
+                measure_boxes.append(
+                    _MeasureBox(
+                        page_idx=p_idx,
+                        measure_idx=m_cursor,
+                        measure_number=m_num,
+                        start_s=st_s,
+                        end_s=en_s,
+                        x0=off_x + round(min(m_xs) * sx),
+                        y0=off_y + round(min(m_ys) * sy) - 10,
+                        x1=off_x + round(max(m_xs) * sx),
+                        y1=off_y + round(max(m_ys) * sy) + 10,
+                    )
+                )
+                m_cursor += 1
+
+    return page_images, measure_boxes, staff_boxes
+
+
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for cand in ("arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "segoeui.ttf"):
+        try:
+            return ImageFont.truetype(cand, size=size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _compose_page_with_highlight(
+    base_page: Image.Image,
+    page_idx: int,
+    staff_boxes: list[_StaffBox],
+    highlight_part_index: int | None,
+) -> Image.Image:
+    """Aplica una banda de resaltado suave sobre el pentagrama de la voz destacada."""
+    if highlight_part_index is None:
+        return base_page.copy()
+    rgba = base_page.convert("RGBA")
+    overlay = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    for sb in staff_boxes:
+        if sb.page_idx == page_idx and sb.staff_idx == highlight_part_index:
+            draw.rectangle(
+                [sb.x0, max(0, sb.y0 - 4), sb.x1, min(BODY_H - 1, sb.y1 + 4)],
+                fill=(147, 51, 234, 42),
+            )
+    return Image.alpha_composite(rgba, overlay).convert("RGB")
+
+
+def _encode_video_from_layout(
+    page_images: list[Image.Image],
+    measure_boxes: list[_MeasureBox],
+    staff_boxes: list[_StaffBox],
+    audio_path: Path,
+    out_mp4: Path,
+    *,
+    title: str,
+    subtitle: str,
+    highlight_part_index: int | None,
+    total_duration_s: float,
+) -> Path:
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        raise RuntimeError("ffmpeg no está instalado en el sistema.")
+
+    highlighted_pages = [
+        _compose_page_with_highlight(img, idx, staff_boxes, highlight_part_index)
+        for idx, img in enumerate(page_images)
+    ]
+    font_title = _load_font(21)
+    font_sub = _load_font(16)
+
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-s",
+        f"{VIDEO_W}x{VIDEO_H}",
+        "-pix_fmt",
+        "rgb24",
+        "-r",
+        str(VIDEO_FPS),
+        "-i",
+        "pipe:0",
+        "-i",
+        str(audio_path),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-tune",
+        "stillimage",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-movflags",
+        "+faststart",
+        "-shortest",
+        str(out_mp4),
+    ]
+
+    err_log = out_mp4.with_suffix(".ffmpeg.log")
+    with err_log.open("wb") as err_f:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_f)
+        assert proc.stdin is not None
+
+        n_frames = max(VIDEO_FPS, int((total_duration_s + 0.8) * VIDEO_FPS))
+        m_idx = 0
+        n_measures = len(measure_boxes)
+
+        try:
+            for f_i in range(n_frames):
+                t = f_i / VIDEO_FPS
+                while m_idx + 1 < n_measures and t >= measure_boxes[m_idx].end_s:
+                    m_idx += 1
+
+                cur_box = measure_boxes[m_idx] if n_measures > 0 else None
+                p_idx = cur_box.page_idx if cur_box is not None else 0
+                page_img = highlighted_pages[min(p_idx, len(highlighted_pages) - 1)]
+
+                frame = Image.new("RGB", (VIDEO_W, VIDEO_H), (255, 255, 255))
+                frame.paste(page_img, (0, HEADER_H))
+                draw = ImageDraw.Draw(frame)
+
+                # Cabecera limpia
+                draw.rectangle([0, 0, VIDEO_W, HEADER_H], fill=(36, 59, 53))
+                draw.text((22, 14), title[:64], fill=(255, 255, 255), font=font_title)
+                right_txt = (
+                    f"{subtitle}  ·  Compás {cur_box.measure_number}  ·  openmusicrepository.com"
+                    if cur_box is not None
+                    else f"{subtitle}  ·  openmusicrepository.com"
+                )
+                bbox = draw.textbbox((0, 0), right_txt, font=font_sub)
+                tw = bbox[2] - bbox[0]
+                draw.text((max(22, VIDEO_W - tw - 22), 18), right_txt, fill=(216, 235, 228), font=font_sub)
+
+                # Cursor deslizante sobre el compás activo
+                if cur_box is not None and t <= cur_box.end_s + 0.5:
+                    dur = max(0.05, cur_box.end_s - cur_box.start_s)
+                    frac = min(1.0, max(0.0, (t - cur_box.start_s) / dur))
+                    cx = round(cur_box.x0 + (cur_box.x1 - cur_box.x0) * frac)
+                    cy0 = HEADER_H + max(0, cur_box.y0)
+                    cy1 = HEADER_H + min(BODY_H - 1, cur_box.y1)
+                    draw.rectangle([cx - 2, cy0, cx + 2, cy1], fill=(126, 34, 206))
+
+                proc.stdin.write(frame.tobytes())
+        finally:
+            proc.stdin.close()
+
+        rc = proc.wait()
+
+    err_txt = err_log.read_text(encoding="utf-8", errors="ignore") if err_log.is_file() else ""
+    err_log.unlink(missing_ok=True)
+    if rc != 0 or not out_mp4.is_file():
+        raise RuntimeError(f"ffmpeg falló al generar el vídeo MP4 (rc={rc}): {err_txt[:300]}")
+    return out_mp4
+
+
+def synthesize_rehearsal_video(
+    xml_path: Path,
+    out_mp4: Path,
+    *,
+    mode: str = "focus",  # "focus" | "tutti" | "solo"
+    part_index: int | None = None,
+    bpm_override: float | None = None,
+    title: str | None = None,
+) -> Path:
+    """Genera un vídeo MP4 HD con partitura completa sincronizada, voz resaltada y audio FluidSynth."""
+    eff_mode = mode.strip().lower() if mode else "focus"
+    if eff_mode not in ("focus", "tutti", "solo"):
+        eff_mode = "focus"
+
+    bpm = _detect_bpm(xml_path, bpm_override)
+    timings = _extract_measure_timings(xml_path, bpm)
+    total_s = timings[-1][2] if timings else 10.0
+    page_images, measure_boxes, staff_boxes = _render_landscape_pages_and_boxes(xml_path, timings)
+
+    parts_info = list_synth_parts(xml_path)
+    part_label = "Todas las voces"
+    hl_idx: int | None = None
+    if eff_mode in ("focus", "solo") and part_index is not None:
+        hl_idx = part_index
+        found = next((p for p in parts_info if p.part_index == part_index), None)
+        pname = found.part_name if found else f"Voz {part_index}"
+        part_label = f"{pname} destacada + coro" if eff_mode == "focus" else f"Solo {pname}"
+    else:
+        part_label = "Tutti (todas las voces)"
+
+    safe_title = (title or xml_path.stem.replace("_assembled", "").replace("_unrolled", "")).strip() or "Partitura"
+
+    with tempfile.TemporaryDirectory() as td:
+        audio_tmp = synthesize_score_audio(
+            xml_path,
+            Path(td) / "track.mp3",
+            mode=eff_mode,
+            part_index=part_index,
+            audio_format="mp3",
+            bpm_override=bpm,
+        )
+        return _encode_video_from_layout(
+            page_images,
+            measure_boxes,
+            staff_boxes,
+            audio_tmp,
+            out_mp4,
+            title=safe_title,
+            subtitle=part_label,
+            highlight_part_index=hl_idx,
+            total_duration_s=total_s,
+        )
+
+
+def synthesize_all_voices_video_pack(
+    xml_path: Path,
+    out_zip: Path,
+    *,
+    bpm_override: float | None = None,
+    title: str | None = None,
+    include_tutti: bool = True,
+) -> Path:
+    """Genera un ZIP con un vídeo MP4 por cada voz (en modo voz destacada + coro) y opcionalmente Tutti.
+
+    Reutiliza el renderizado Verovio y las cajas de compases una sola vez para todas las voces.
+    """
+    bpm = _detect_bpm(xml_path, bpm_override)
+    timings = _extract_measure_timings(xml_path, bpm)
+    total_s = timings[-1][2] if timings else 10.0
+    page_images, measure_boxes, staff_boxes = _render_landscape_pages_and_boxes(xml_path, timings)
+
+    parts_info = list_synth_parts(xml_path)
+    vocal_parts = [p for p in parts_info if p.is_vocal] or parts_info
+    safe_title = (title or xml_path.stem.replace("_assembled", "").replace("_unrolled", "")).strip() or "Partitura"
+    stem_clean = re.sub(r"[^a-zA-Z0-9._-]+", "_", safe_title).strip("_") or "partitura"
+
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        tmp_dir = Path(td)
+        generated_files: list[Path] = []
+
+        for p in vocal_parts:
+            p_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", p.part_name).strip("_") or f"Voz_{p.part_index}"
+            audio_mp3 = synthesize_score_audio(
+                xml_path,
+                tmp_dir / f"a_{p.part_index}.mp3",
+                mode="focus",
+                part_index=p.part_index,
+                audio_format="mp3",
+                bpm_override=bpm,
+            )
+            mp4_path = tmp_dir / f"{stem_clean}_{p.part_index}_{p_slug}.mp4"
+            _encode_video_from_layout(
+                page_images,
+                measure_boxes,
+                staff_boxes,
+                audio_mp3,
+                mp4_path,
+                title=safe_title,
+                subtitle=f"{p.part_name} destacada + coro",
+                highlight_part_index=p.part_index,
+                total_duration_s=total_s,
+            )
+            generated_files.append(mp4_path)
+
+        if include_tutti:
+            audio_tutti = synthesize_score_audio(
+                xml_path,
+                tmp_dir / "a_tutti.mp3",
+                mode="tutti",
+                audio_format="mp3",
+                bpm_override=bpm,
+            )
+            mp4_tutti = tmp_dir / f"{stem_clean}_0_Tutti.mp4"
+            _encode_video_from_layout(
+                page_images,
+                measure_boxes,
+                staff_boxes,
+                audio_tutti,
+                mp4_tutti,
+                title=safe_title,
+                subtitle="Tutti (todas las voces)",
+                highlight_part_index=None,
+                total_duration_s=total_s,
+            )
+            generated_files.append(mp4_tutti)
+
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            for f in generated_files:
+                zf.write(f, arcname=f.name)
+
+    return out_zip
