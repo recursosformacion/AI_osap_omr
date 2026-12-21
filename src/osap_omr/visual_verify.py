@@ -327,7 +327,12 @@ def _render_single_measure_verovio(
     if hidden_selectors:
         css = ",".join(hidden_selectors) + "{display:none !important;}"
         svg = svg.replace("</defs>", f"</defs><style>{css}</style>", 1)
-    png_bytes = resvg_py.svg_to_bytes(svg_string=svg)
+    if not svg or "<svg" not in svg:
+        return Image.new("RGB", (200, 80), (255, 255, 255))
+    try:
+        png_bytes = resvg_py.svg_to_bytes(svg_string=svg)
+    except (ValueError, RuntimeError):
+        return Image.new("RGB", (200, 80), (255, 255, 255))
     rgba = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
     bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
     rgb = Image.alpha_composite(bg, rgba).convert("RGB")
@@ -650,7 +655,10 @@ def run_visual_verification(
     import verovio
 
     verovio.enableLog(verovio.LOG_OFF)
-    tk = verovio.toolkit()
+    tk = verovio.toolkit(False)
+    res_dir = Path(verovio.__file__).resolve().parent / "data"
+    if res_dir.is_dir():
+        tk.setResourcePath(str(res_dir))
     tk.setOptions(
         {
             "adjustPageHeight": True,
