@@ -166,12 +166,13 @@ class OmrJobManager:
         dst_xml.write_bytes(xml_bytes)
 
         audit = audit_musicxml(dst_xml)
+        measures_per_part = audit.total_measures // max(1, audit.parts_count)
         summary: dict[str, Any] = {
             "source_kind": "musicxml_import",
-            "parts": audit.parts_count,
-            "measures": audit.measures_count,
-            "rhythm_ok_pct": audit.rhythm_ok_pct,
-            "lyrics_count": audit.lyrics_count,
+            "parts_count": audit.parts_count,
+            "measures_per_part": measures_per_part,
+            "rhythm_accuracy_pct": audit.rhythm_accuracy_pct,
+            "total_notes": audit.total_notes,
         }
         now = time.time()
         state = JobState(
@@ -179,7 +180,6 @@ class OmrJobManager:
             filename=raw_name,
             status="ready",
             created_at=now,
-            started_at=now,
             finished_at=now,
             pages_total=0,
             pages_done=0,
