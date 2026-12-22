@@ -441,9 +441,19 @@ def extract_pdf_page_words(
 
             music_fonts: set[str] = set()
             music_glyphs = set("&?˙œπŒ‰ÂÊËÎÏÔÖÙÛÜ")
+
+            def _has_smufl(s: str) -> bool:
+                return any(0xE000 <= ord(ch) <= 0xF8FF for ch in s)
+
             for fname, toks in font_samples.items():
                 low = fname.lower()
-                if any(k in low for k in ("maestro", "petrucci", "opus", "bravura", "leland", "sonata", "engraver", "music")):
+                if any(
+                    k in low
+                    for k in ("maestro", "petrucci", "opus", "bravura", "leland", "petaluma", "sonata", "engraver", "music")
+                ):
+                    music_fonts.add(fname)
+                    continue
+                if len(toks) >= 4 and sum(1 for t in toks if _has_smufl(t)) / len(toks) >= 0.40:
                     music_fonts.add(fname)
                     continue
                 if len(toks) >= 8:
@@ -462,7 +472,7 @@ def extract_pdf_page_words(
                         if str(sp.get("font") or "") in music_fonts:
                             continue
                         txt = str(sp.get("text") or "").strip()
-                        if not txt:
+                        if not txt or _has_smufl(txt):
                             continue
                         x0, y0, x1, y1 = sp["bbox"]
                         span_w = max(1.0, float(x1) - float(x0))

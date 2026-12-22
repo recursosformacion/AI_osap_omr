@@ -46,7 +46,7 @@ from osap_omr.score_review import review_musicxml
 from osap_omr.score_viewer import build_synced_score_svg
 from osap_omr.unroll_repeats import unroll_musicxml
 from osap_omr.video_synth import synthesize_all_voices_video_pack, synthesize_rehearsal_video
-from osap_omr.visual_verify import run_visual_verification
+from osap_omr.visual_verify import repair_suspicious_measures_via_optical_diff, run_visual_verification
 from osap_omr.vocal_synth import is_fluidsynth_available, list_synth_parts, synthesize_score_audio
 
 
@@ -89,7 +89,7 @@ class JobState:
         }
 
 
-_CACHE_VERSION = "v4"
+_CACHE_VERSION = "v5"
 
 
 def _compute_cache_key(
@@ -420,7 +420,13 @@ class OmrJobManager:
             systems = group_staves_into_systems(arr, staves)
             if systems:
                 if score_meta is None and staves:
-                    score_meta = extract_score_metadata(p.image_path, staves[0].y_top)
+                    score_meta = extract_score_metadata(
+                        p.image_path,
+                        staves[0].y_top,
+                        pdf_path=pdf_path,
+                        page_number=p.page_number,
+                        dpi=300,
+                    )
                 crops = crop_staff_images(p.image_path, systems, staves_dir, p.page_number)
                 crops_per_page[p.page_number] = len(crops)
                 for crop in crops:
@@ -482,6 +488,14 @@ class OmrJobManager:
         )
         repair_vocal_octave_outliers(assembled_xml)
         apply_learned_corrections(assembled_xml)
+
+        opt_repair_dict: dict[str, Any] | None = None
+        if state.visual_verify and asm.measure_refs:
+            opt_rep = repair_suspicious_measures_via_optical_diff(
+                assembled_xml, asm.measure_refs, max_repairs=16
+            )
+            opt_repair_dict = opt_rep.to_dict()
+
         report = audit_musicxml(assembled_xml)
 
         vis_dict: dict[str, Any] | None = None
@@ -506,6 +520,7 @@ class OmrJobManager:
             "rhythm_accuracy_pct": report.rhythm_accuracy_pct,
             "total_notes": report.total_notes,
             "issues_count": len(report.issues),
+            "optical_auto_repairs": opt_repair_dict,
             "visual_verification": vis_dict,
             "deep_study": deep_plan.to_dict(),
         }

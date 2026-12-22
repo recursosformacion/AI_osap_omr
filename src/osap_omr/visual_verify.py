@@ -811,3 +811,249 @@ def run_visual_verification(
         mean_optical_score=mean_score,
         results=results,
     )
+
+
+@dataclass
+class OpticalRepairSummary:
+    checked: int
+    repaired: int
+    mean_gain_pct: float
+    details: list[dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "checked": self.checked,
+            "repaired": self.repaired,
+            "mean_gain_pct": self.mean_gain_pct,
+            "details": self.details[:20],
+        }
+
+
+def _generate_measure_hypotheses(m_obj: stream.Measure) -> list[tuple[str, stream.Measure]]:
+    """Genera hipótesis musicales acotadas para reparar un compás sospechoso (válido en PDF digital y escaneo)."""
+    from copy import deepcopy
+    from music21 import note as m21_note
+
+    notes = [el for el in m_obj.recurse().notes if isinstance(el, m21_note.Note)]
+    if not notes:
+        return []
+
+    bar_ql = float(m_obj.barDuration.quarterLength) if getattr(m_obj, "barDuration", None) else 4.0
+    act_ql = float(m_obj.duration.quarterLength)
+    cands: list[tuple[str, stream.Measure]] = []
+
+    # 1. Transposición ±1 octava del compás completo (clave o línea adicional mal leída)
+    for shift, lbl in ((-12, "octave_down"), (12, "octave_up")):
+        m_copy = deepcopy(m_obj)
+        ok_range = True
+        for n in m_copy.recurse().notes:
+            if isinstance(n, m21_note.Note):
+                nv = int(n.pitch.midi) + shift
+                if not (36 <= nv <= 88):
+                    ok_range = False
+                    break
+                n.pitch.midi = nv
+        if ok_range:
+            cands.append((lbl, m_copy))
+
+    # 2. Reparar nota outlier aislada (±12 semitonos si salta >= 10 st respecto a la mediana del compás)
+    if len(notes) >= 2:
+        med_midi = sorted(int(n.pitch.midi) for n in notes)[len(notes) // 2]
+        outlier_idx = max(range(len(notes)), key=lambda i: abs(int(notes[i].pitch.midi) - med_midi))
+        if abs(int(notes[outlier_idx].pitch.midi) - med_midi) >= 10:
+            for shift, lbl in ((-12, "outlier_octave_down"), (12, "outlier_octave_up")):
+                m_copy = deepcopy(m_obj)
+                c_notes = [el for el in m_copy.recurse().notes if isinstance(el, m21_note.Note)]
+                if outlier_idx < len(c_notes):
+                    nv = int(c_notes[outlier_idx].pitch.midi) + shift
+                    if 36 <= nv <= 88 and abs(nv - med_midi) < abs(int(notes[outlier_idx].pitch.midi) - med_midi):
+                        c_notes[outlier_idx].pitch.midi = nv
+                        cands.append((lbl, m_copy))
+
+    # 3. Escala rítmica ×2 o ÷2 cuando el OMR leyó corcheas como negras (con o sin silencio de relleno al final)
+    if bar_ql > 0 and act_ql > 0:
+        all_items = list(m_obj.notesAndRests)
+        # Detectar si hay silencios finales añadidos de relleno (p. ej. music21 al guardar MusicXML)
+        last_note_pos = max((i for i, el in enumerate(all_items) if not isinstance(el, m21_note.Rest)), default=-1)
+        trailing_rests = all_items[last_note_pos + 1 :] if last_note_pos >= 0 else []
+        trailing_rest_ql = sum(float(r.duration.quarterLength) for r in trailing_rests)
+        effective_ql = act_ql - trailing_rest_ql if trailing_rests else act_ql
+
+        ratio_eff = effective_ql / bar_ql
+        ratio_full = act_ql / bar_ql
+        scale_factor: float | None = None
+        lbl_scale = ""
+        drop_trailing = False
+        if 0.42 <= ratio_eff <= 0.62:
+            scale_factor, lbl_scale, drop_trailing = 2.0, "duration_x2", bool(trailing_rests)
+        elif 1.75 <= ratio_full <= 2.25:
+            scale_factor, lbl_scale, drop_trailing = 0.5, "duration_div2", False
+
+        if scale_factor is not None:
+            m_copy = deepcopy(m_obj)
+            items = list(m_copy.notesAndRests)
+            cut_idx = (
+                max((i for i, el in enumerate(items) if not isinstance(el, m21_note.Rest)), default=-1) + 1
+                if drop_trailing
+                else len(items)
+            )
+            for idx_el, el in enumerate(items):
+                old_off = float(el.offset)
+                old_ql = float(el.duration.quarterLength)
+                m_copy.remove(el)
+                if idx_el >= cut_idx:
+                    continue
+                el.duration.quarterLength = max(0.125, old_ql * scale_factor)
+                if hasattr(el, "beams") and el.beams is not None:
+                    el.beams.beamsList = []
+                m_copy.insert(old_off * scale_factor, el)
+            cands.append((lbl_scale, m_copy))
+
+    return cands
+
+
+def repair_suspicious_measures_via_optical_diff(
+    xml_path: Path,
+    measure_refs: list[MeasureVisualRef],
+    *,
+    trigger_threshold: float = 62.0,
+    min_gain: float = 4.0,
+    max_repairs: int = 16,
+) -> OpticalRepairSummary:
+    """Auto-reparación en lazo cerrado: prueba hipótesis musicales y solo acepta si mejora el Diff óptico.
+
+    Funciona exactamente igual sobre PDFs digitales, escaneos antiguos o imágenes, porque usa
+    el recorte real del PDF como oráculo objetivo contra el render Verovio de cada hipótesis.
+    """
+    import verovio
+
+    if not xml_path.is_file() or not measure_refs:
+        return OpticalRepairSummary(checked=0, repaired=0, mean_gain_pct=0.0, details=[])
+
+    verovio.enableLog(verovio.LOG_OFF)
+    tk = verovio.toolkit(False)
+    res_dir = Path(verovio.__file__).resolve().parent / "data"
+    if res_dir.is_dir():
+        tk.setResourcePath(str(res_dir))
+    tk.setOptions(
+        {
+            "adjustPageHeight": True,
+            "pageWidth": 900,
+            "pageMarginTop": 10,
+            "pageMarginBottom": 10,
+            "pageMarginLeft": 10,
+            "pageMarginRight": 10,
+            "scale": 45,
+            "footer": "none",
+            "header": "none",
+        }
+    )
+
+    score = converter.parse(str(xml_path))
+    parts = list(score.parts) if hasattr(score, "parts") else [score]
+
+    measure_lookup: dict[tuple[int, int], tuple[stream.Part, stream.Measure, clef.Clef, key.KeySignature, meter.TimeSignature]] = {}
+    for p_idx, part in enumerate(parts, start=1):
+        cur_clef: clef.Clef = clef.TrebleClef()
+        cur_ks: key.KeySignature = key.KeySignature(0)
+        cur_ts: meter.TimeSignature = meter.TimeSignature("4/4")
+        for m in part.getElementsByClass(stream.Measure):
+            for c in m.getElementsByClass(clef.Clef):
+                cur_clef = c
+            for ks in m.getElementsByClass(key.KeySignature):
+                cur_ks = ks
+            for ts in m.getElementsByClass(meter.TimeSignature):
+                cur_ts = ts
+            measure_lookup[(p_idx, int(m.number))] = (part, m, cur_clef, cur_ks, cur_ts)
+
+    min_x0_by_row: dict[tuple[Path, int, int], int] = {}
+    for ref in measure_refs:
+        row_key = (ref.page_image_path, ref.part_index, round(ref.y_top / 10))
+        prev = min_x0_by_row.get(row_key)
+        if prev is None or ref.x0 < prev:
+            min_x0_by_row[row_key] = ref.x0
+
+    page_cache: dict[Path, Image.Image] = {}
+    checked = 0
+    repaired = 0
+    gains: list[float] = []
+    details: list[dict[str, Any]] = []
+
+    for ref in measure_refs:
+        if repaired >= max_repairs:
+            break
+        entry = measure_lookup.get((ref.part_index, ref.measure_number))
+        if entry is None or not ref.page_image_path.is_file():
+            continue
+        part_obj, m_obj, cur_clef, cur_ks, cur_ts = entry
+        if len(list(m_obj.recurse().notes)) == 0:
+            continue
+
+        if ref.page_image_path not in page_cache:
+            page_cache[ref.page_image_path] = Image.open(ref.page_image_path).convert("RGB")
+        page_img = page_cache[ref.page_image_path]
+        pw, ph = page_img.size
+        pad_y = round(ref.line_spacing * 1.15)
+        y0, y1 = max(0, ref.y_top - pad_y), min(ph, ref.y_bottom + pad_y)
+        x0, x1 = max(0, ref.x0 - 4), min(pw, ref.x1 + 4)
+        if (x1 - x0) < 16 or (y1 - y0) < 16:
+            continue
+        orig_crop = page_img.crop((x0, y0, x1, y1))
+
+        row_key = (ref.page_image_path, ref.part_index, round(ref.y_top / 10))
+        is_first = abs(ref.x0 - min_x0_by_row.get(row_key, ref.x0)) <= 12
+        sharps_cnt = abs(int(cur_ks.sharps)) if cur_ks is not None else 0
+        drop_left_px = round(ref.line_spacing * (4.2 + 1.1 * sharps_cnt + (2.5 if ref.measure_number <= 1 else 0.0))) if is_first else 0
+
+        has_explicit_meter = m_obj.timeSignature is not None
+        base_img = _render_single_measure_verovio(
+            tk, m_obj, cur_clef, cur_ks, cur_ts,
+            strip_lyrics=True, hide_clef_key=True, hide_meter=not has_explicit_meter, hide_dynamics=True,
+        )
+        base_score, _, _, _, _ = compare_measure_images(orig_crop, base_img, is_whole_rest=False, drop_left_px=drop_left_px)
+        checked += 1
+
+        bar_ql = float(m_obj.barDuration.quarterLength) if getattr(m_obj, "barDuration", None) else 4.0
+        base_rhythm_err = abs(float(m_obj.duration.quarterLength) - bar_ql)
+        if base_score >= trigger_threshold and base_rhythm_err <= 0.12:
+            continue
+
+        best_score = base_score
+        best_cand: tuple[str, stream.Measure] | None = None
+        for hyp_name, hyp_m in _generate_measure_hypotheses(m_obj):
+            hyp_rhythm_err = abs(float(hyp_m.duration.quarterLength) - bar_ql)
+            if hyp_rhythm_err > base_rhythm_err + 0.05:
+                continue
+            hyp_img = _render_single_measure_verovio(
+                tk, hyp_m, cur_clef, cur_ks, cur_ts,
+                strip_lyrics=True, hide_clef_key=True, hide_meter=not has_explicit_meter, hide_dynamics=True,
+            )
+            hyp_score, _, _, _, _ = compare_measure_images(
+                orig_crop, hyp_img, is_whole_rest=False, drop_left_px=drop_left_px
+            )
+            if hyp_score > best_score:
+                best_score = hyp_score
+                best_cand = (hyp_name, hyp_m)
+
+        if best_cand is not None and (best_score - base_score) >= min_gain:
+            hyp_name, hyp_m = best_cand
+            part_obj.replace(m_obj, hyp_m)
+            repaired += 1
+            gain = round(best_score - base_score, 1)
+            gains.append(gain)
+            details.append(
+                {
+                    "part": ref.part_name,
+                    "measure": ref.measure_number,
+                    "hypothesis": hyp_name,
+                    "before": round(base_score, 1),
+                    "after": round(best_score, 1),
+                    "gain": gain,
+                }
+            )
+
+    if repaired > 0:
+        score.write("musicxml", fp=str(xml_path))
+
+    mean_gain = round(sum(gains) / len(gains), 1) if gains else 0.0
+    return OpticalRepairSummary(checked=checked, repaired=repaired, mean_gain_pct=mean_gain, details=details)
