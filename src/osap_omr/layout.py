@@ -230,20 +230,34 @@ def _has_left_connector(ink: np.ndarray, upper: StaffBand, lower: StaffBand) -> 
 
 
 def group_staves_into_systems(gray: np.ndarray, staves: list[StaffBand]) -> list[SystemBand]:
-    """Agrupa pentagramas en sistemas usando la barra vertical continua del margen izquierdo."""
+    """Agrupa pentagramas en sistemas usando la barra vertical continua del margen izquierdo.
+
+    Usa tinta oscura (`gray < 185`) para evitar que sombras grises del lomo de escaneos
+    fusionen dos sistemas distintos en uno de 8 pentagramas; solo recurre a `gray < 210`
+    si la página tiene fondo blanco limpio y no apareció ningún conector oscuro.
+    """
     if not staves:
         return []
-    ink = (gray < 215).astype(np.uint8)
-    systems: list[SystemBand] = []
-    current: list[StaffBand] = [staves[0]]
 
-    for prev, curr in itertools.pairwise(staves):
-        if _has_left_connector(ink, prev, curr):
-            current.append(curr)
-        else:
-            systems.append(SystemBand(index=len(systems), staves=current))
-            current = [curr]
-    systems.append(SystemBand(index=len(systems), staves=current))
+    def _split_with_threshold(thr: int) -> list[SystemBand]:
+        ink = (gray < thr).astype(np.uint8)
+        out: list[SystemBand] = []
+        current: list[StaffBand] = [staves[0]]
+        for prev, curr in itertools.pairwise(staves):
+            if _has_left_connector(ink, prev, curr):
+                current.append(curr)
+            else:
+                out.append(SystemBand(index=len(out), staves=current))
+                current = [curr]
+        out.append(SystemBand(index=len(out), staves=current))
+        return out
+
+    systems = _split_with_threshold(185)
+    # Respaldo para PDFs vectoriales con barra de sistema muy fina/tenue sobre fondo blanco puro
+    if len(systems) == len(staves) and len(staves) >= 2 and float(np.median(gray)) >= 250.0:
+        alt = _split_with_threshold(210)
+        if len(alt) < len(systems):
+            return alt
     return systems
 
 
