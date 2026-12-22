@@ -1186,4 +1186,72 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             filename=out_path.name,
         )
 
+    @app.get("/v1/arrange/creative/options")
+    def get_creative_arrange_options() -> dict[str, Any]:
+        from osap_omr.creative_arranger import list_creative_options
+
+        return list_creative_options()
+
+    @app.post("/v1/arrange/creative/diagnose")
+    async def creative_diagnose_endpoint(
+        file: Annotated[UploadFile, File(...)],
+    ) -> dict[str, Any]:
+        from osap_omr.creative_arranger import diagnose_score
+
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="MusicXML vacío")
+        work_dir = manager.work_root / f"diag_{uuid.uuid4().hex[:12]}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        src_name = Path(file.filename or "score.musicxml").name
+        src_path = work_dir / src_name
+        src_path.write_bytes(data)
+        try:
+            return diagnose_score(src_path)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"No se pudo diagnosticar la partitura: {exc}") from exc
+
+    @app.post("/v1/arrange/creative/proposals")
+    async def creative_proposals_endpoint(
+        file: Annotated[UploadFile, File(...)],
+        template_id: Annotated[str, Form()] = "4v_satb",
+        movement_level: Annotated[str, Form()] = "dinamico",
+        transpose_semitones: Annotated[int, Form()] = 0,
+        variants: Annotated[str, Form()] = "bloque_limpio,antifonal,rotatoria_colchon,contramelodia_imitacion,ostinato_ritmico",
+    ) -> dict[str, Any]:
+        import base64
+
+        from osap_omr.creative_arranger import generate_creative_proposals
+
+        if not -12 <= transpose_semitones <= 12:
+            raise HTTPException(status_code=422, detail="La transposición debe estar entre -12 y +12 semitonos.")
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="MusicXML vacío")
+
+        work_dir = manager.work_root / f"creative_{uuid.uuid4().hex[:12]}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        src_name = Path(file.filename or "score.musicxml").name
+        src_path = work_dir / src_name
+        src_path.write_bytes(data)
+        variant_list = [v.strip() for v in variants.split(",") if v.strip()]
+
+        try:
+            result = generate_creative_proposals(
+                src_path,
+                work_dir / "out",
+                template_id=template_id,
+                movement_level=movement_level,
+                transpose_semitones=transpose_semitones,
+                variant_ids=variant_list,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"No se pudieron generar las propuestas: {exc}") from exc
+
+        for prop in result["proposals"]:
+            xml_path = Path(prop.pop("out_xml"))
+            prop["filename"] = xml_path.name
+            prop["musicxml_b64"] = base64.b64encode(xml_path.read_bytes()).decode("ascii")
+        return result
+
     return app
