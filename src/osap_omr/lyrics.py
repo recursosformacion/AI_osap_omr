@@ -114,11 +114,19 @@ def _get_ocr() -> Any:
 
         cores = os.cpu_count() or 2
         threads = 2 if cores >= 4 else 1
-        inst = RapidOCR(
-            det_limit_type="max",
-            det_limit_side_len=2048,
-            intra_op_num_threads=threads,
-        )
+        try:
+            inst = RapidOCR(
+                det_limit_type="max",
+                det_limit_side_len=2048,
+                intra_op_num_threads=threads,
+            )
+        except (KeyError, TypeError, ValueError):
+            # Algunas versiones de rapidocr_onnxruntime (Linux) fallan con KeyError('model_path')
+            # al pasar kwargs de Det sin ruta explícita de modelo.
+            try:
+                inst = RapidOCR(intra_op_num_threads=threads)
+            except (KeyError, TypeError, ValueError):
+                inst = RapidOCR()
         local.ocr = inst
     return inst
 
