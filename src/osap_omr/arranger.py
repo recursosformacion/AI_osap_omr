@@ -50,8 +50,37 @@ from osap_omr.arrange_satb import (
     _midi_to_note,
     _pick_harmonized_chord,
     _pitches_at_offset,
+    pick_chord_for_span,
 )
 from osap_omr.assembler import _postprocess_musicxml_layout
+
+
+CHORAL_STYLES: dict[str, dict[str, str]] = {
+    "classic": {
+        "id": "classic",
+        "label": "Coral clásico (homofónico con cadencias)",
+        "description": "Todas las voces cantan el texto juntas con ritmo armónico por compás, cadencias de frase (V7→I) y conducción coral sin 5ªs/8ªs paralelas.",
+    },
+    "melody_pad": {
+        "id": "melody_pad",
+        "label": "Melodía + colchón coral (mm / oooh)",
+        "description": "Soprano lleva la melodía con letra mientras Contralto, Tenor y Bajo sostienen acordes largos suaves por compás.",
+    },
+    "progressive": {
+        "id": "progressive",
+        "label": "Dinámico por secciones (creciendo en textura)",
+        "description": "Empieza a 2 voces suaves (S+C), añade colchón masculino en la 2ª sección y abre a Tutti de 4 voces en estribillo y final.",
+    },
+    "modal_open": {
+        "id": "modal_open",
+        "label": "Folk / Modal abierto (pedales y cuartas)",
+        "description": "Armonía más diáfana para repertorio tradicional o sacro antiguo, con pedales en el Bajo y menor saturación tonal.",
+    },
+}
+
+
+def list_styles() -> list[dict[str, str]]:
+    return list(CHORAL_STYLES.values())
 
 
 @dataclass(frozen=True)
@@ -237,30 +266,39 @@ def _lowest_pitch_midi(m: stream.Measure | None, target_offset: float) -> int | 
 
 def _extract_four_voice_timeline(
     src: stream.Score,
+    *,
+    style: str = "classic",
 ) -> tuple[list[_MeasureTimeline], key.Key, str, int, list[stream.Part]]:
-    """Extrae una línea temporal uniforme de 4 pilares armónicos `(S, A, T, B)` desde cualquier Score."""
+    """Extrae una línea temporal uniforme de 4 pilares armónicos `(S, A, T, B)` desde cualquier Score.
+
+    Soporta 5 estrategias automáticas según la partitura origen:
+    - `direct_4voice`: ya hay 4+ voces independientes.
+    - `expanded_3v`: 3 voces a cappella (ej. SSA/SAB) → conserva las 3 intactas y sintetiza el Bajo.
+    - `expanded_2v`: 2 voces a cappella (dueto SA) → conserva las 2 intactas y sintetiza Tenor y Bajo.
+    - `extracted`: melodía + teclado/órgano con acordes → extrae la armonía real del acompañamiento.
+    - `harmonized`: melodía monofónica → ritmo armónico por compás/medio compás + cadencias reales.
+    """
     parts = list(src.parts) if hasattr(src, "parts") else [src]
     if not parts:
         raise ValueError("El MusicXML de entrada no contiene partes.")
 
     score_key = src.analyze("key")
     triads = _diatonic_triads(score_key)
+    eff_style = style if style in CHORAL_STYLES else "classic"
 
     melody_part = parts[0]
     second_voice_part: stream.Part | None = None
     accomp_parts: list[stream.Part] = []
 
-    # Detectar si la partitura ya es una obra a 4+ voces independientes (sin que P3/P4 sean solo piano acordal)
-    p3_has_chords = (
-        len(parts) >= 4
-        and (
-            len(list(parts[2].recurse().getElementsByClass(chord.Chord))) >= 4
-            or len(list(parts[3].recurse().getElementsByClass(chord.Chord))) >= 4
-        )
-    )
-    direct_4voice = len(parts) >= 4 and not p3_has_chords
+    def _part_has_chords(pt: stream.Part) -> bool:
+        return len(list(pt.recurse().getElementsByClass(chord.Chord))) >= 4
 
-    if not direct_4voice:
+    p3_has_chords = len(parts) >= 4 and (_part_has_chords(parts[2]) or _part_has_chords(parts[3]))
+    direct_4voice = len(parts) >= 4 and not p3_has_chords
+    expanded_3v = len(parts) == 3 and not _part_has_chords(parts[1]) and not _part_has_chords(parts[2])
+    expanded_2v = len(parts) == 2 and not _part_has_chords(parts[1])
+
+    if not direct_4voice and not expanded_3v and not expanded_2v:
         if len(parts) == 4:
             second_voice_part = parts[1]
             accomp_parts = [parts[2], parts[3]]
@@ -275,12 +313,17 @@ def _extract_four_voice_timeline(
     has_chords = any(len(list(ap.recurse().getElementsByClass(chord.Chord))) >= 3 for ap in accomp_parts)
     if direct_4voice:
         mode = "direct_4voice"
+    elif expanded_3v:
+        mode = "expanded_3v"
+    elif expanded_2v:
+        mode = "expanded_2v"
     elif accomp_parts and has_chords:
         mode = "extracted"
     else:
         mode = "harmonized"
 
     mel_measures = list(melody_part.getElementsByClass(stream.Measure))
+    total_bars = max(1, len(mel_measures))
     p2_measures = list(parts[1].getElementsByClass(stream.Measure)) if len(parts) >= 2 else []
     p3_measures = list(parts[2].getElementsByClass(stream.Measure)) if len(parts) >= 3 else []
     p4_measures = list(parts[3].getElementsByClass(stream.Measure)) if len(parts) >= 4 else []
@@ -289,18 +332,80 @@ def _extract_four_voice_timeline(
 
     timelines: list[_MeasureTimeline] = []
     prev_four: tuple[int, int, int, int] | None = None
-    prev_root: int | None = None
+    prev_deg_idx: int | None = None
     parallels_avoided = 0
 
     for idx, mm in enumerate(mel_measures):
         m_num = int(mm.number) if mm.number is not None else idx + 1
         ts_ratio = mm.timeSignature.ratioString if mm.timeSignature is not None else None
         ks_val = int(mm.keySignature.sharps) if mm.keySignature is not None else None
-        is_final = idx == len(mel_measures) - 1
+        bar_ql = float(mm.barDuration.quarterLength) if getattr(mm, "barDuration", None) else 4.0
+        is_final = idx == total_bars - 1
+        is_penultimate = idx == total_bars - 2
+
+        # Rol cadencial de frase (cada 4 compases semicadencia V, cada 8 / final auténtica V7 -> I)
+        bar_1 = idx + 1
+        bar_cadence_role: str | None = None
+        if is_final:
+            bar_cadence_role = "tonic"
+        elif is_penultimate or (bar_1 % 4 == 0 and bar_1 % 8 != 0):
+            bar_cadence_role = "dominant"
+        elif bar_1 % 8 == 0:
+            bar_cadence_role = "tonic"
+        elif bar_1 % 4 == 3:
+            bar_cadence_role = "predominant"
+
+        # Recolectar notas del compás para calcular ritmo armónico (1 acorde por compás en 2/4 o 3/4,
+        # o 2 tramos en 4/4 si hay movimiento armónico en la segunda mitad)
+        v_src = mm.voices[0] if mm.voices else mm
+        raw_els = list(v_src.notesAndRests)
+        use_half_bar = bar_ql >= 3.9 and eff_style in ("classic", "progressive")
+        half_split = bar_ql / 2.0
+
+        span_chords: dict[int, tuple[set[int], int]] = {}
+        if mode in ("harmonized", "expanded_2v", "expanded_3v"):
+            n_spans = 2 if use_half_bar else 1
+            for sp_i in range(n_spans):
+                sp_lo = 0.0 if sp_i == 0 else half_split
+                sp_hi = half_split if (n_spans == 2 and sp_i == 0) else bar_ql + 0.5
+                sp_notes: list[tuple[float, float, int]] = []
+                extra_pcs: set[int] = set()
+                for el in raw_els:
+                    if isinstance(el, note.Rest):
+                        continue
+                    off = float(el.offset)
+                    if sp_lo - 0.01 <= off < sp_hi:
+                        ql = float(el.duration.quarterLength)
+                        sm = int(el.pitches[-1].midi) if isinstance(el, chord.Chord) else int(el.pitch.midi)
+                        sp_notes.append((off, ql, sm))
+                        if mode in ("expanded_2v", "expanded_3v") and idx < len(p2_measures):
+                            for p2m in _pitches_at_offset(p2_measures[idx], off):
+                                extra_pcs.add(p2m % 12)
+                        if mode == "expanded_3v" and idx < len(p3_measures):
+                            for p3m in _pitches_at_offset(p3_measures[idx], off):
+                                extra_pcs.add(p3m % 12)
+
+                sp_cadence = bar_cadence_role
+                if n_spans == 2 and sp_i == 0 and bar_cadence_role == "dominant":
+                    sp_cadence = "predominant"
+                elif n_spans == 2 and sp_i == 1 and is_final:
+                    sp_cadence = "tonic"
+
+                if sp_notes:
+                    c_pcs, r_pc, prev_deg_idx = pick_chord_for_span(
+                        sp_notes,
+                        triads,
+                        prev_deg_idx=prev_deg_idx,
+                        cadence_role=sp_cadence,
+                        style=eff_style,
+                        extra_pcs=extra_pcs or None,
+                    )
+                    span_chords[sp_i] = (c_pcs, r_pc)
+                else:
+                    span_chords[sp_i] = (triads[0][1], triads[0][2])
 
         events: list[_BeatEvent] = []
-        v_src = mm.voices[0] if mm.voices else mm
-        for el in v_src.notesAndRests:
+        for el in raw_els:
             ql = float(el.duration.quarterLength)
             if ql <= 0.0:
                 continue
@@ -312,6 +417,7 @@ def _extract_four_voice_timeline(
 
             s_midi = int(el.pitches[-1].midi) if isinstance(el, chord.Chord) else int(el.pitch.midi)
             lyrics_copy = [deepcopy(lyr) for lyr in el.lyrics] if el.lyrics else None
+            avoided = False
 
             if direct_4voice:
                 a_m = _first_pitch_midi(p2_measures[idx] if idx < len(p2_measures) else None, off)
@@ -325,15 +431,45 @@ def _extract_four_voice_timeline(
                     )
                     prev_four = (s_midi, a_m, t_m, b_m)
                     continue
-                # Si falta alguna voz en ese instante, rellenar con conducción armónica
                 chord_pcs = {p % 12 for p in (s_midi, a_m, t_m, b_m) if p is not None}
                 if len(chord_pcs) < 3:
-                    chord_pcs, prev_root = _pick_harmonized_chord(s_midi, triads, is_final, prev_root)
+                    chord_pcs, _root = _pick_harmonized_chord(s_midi, triads, is_final, None)
                 a_v, t_v, b_v, avoided = _choose_satb_voicing(
                     s_midi,
                     chord_pcs,
                     b_m % 12 if b_m is not None else None,
                     fixed_alto=a_m,
+                    prev_four=prev_four,
+                )
+            elif expanded_3v:
+                # Conservar intactas P1 (Soprano), P2 (Contralto) y P3 (Tenor) y sintetizar solo el Bajo
+                a_m = _first_pitch_midi(p2_measures[idx] if idx < len(p2_measures) else None, off)
+                t_m = _lowest_pitch_midi(p3_measures[idx] if idx < len(p3_measures) else None, off)
+                sp_i = 1 if (use_half_bar and off >= half_split) else 0
+                c_pcs, r_pc = span_chords.get(sp_i, (triads[0][1], triads[0][2]))
+                chord_pcs = set(c_pcs) | {p % 12 for p in (s_midi, a_m, t_m) if p is not None}
+                a_v, t_v, b_v, avoided = _choose_satb_voicing(
+                    s_midi,
+                    chord_pcs,
+                    r_pc,
+                    fixed_alto=a_m if (a_m is not None and 52 <= a_m <= s_midi) else None,
+                    prev_four=prev_four,
+                )
+                if t_m is not None and 48 <= t_m <= a_v:
+                    t_v = t_m
+                    if b_v >= t_v:
+                        b_v = max(41, b_v - 12)
+            elif expanded_2v:
+                # Conservar intactas P1 (Soprano) y P2 (Contralto) y sintetizar Tenor + Bajo
+                a_m = _first_pitch_midi(p2_measures[idx] if idx < len(p2_measures) else None, off)
+                sp_i = 1 if (use_half_bar and off >= half_split) else 0
+                c_pcs, r_pc = span_chords.get(sp_i, (triads[0][1], triads[0][2]))
+                chord_pcs = set(c_pcs) | {p % 12 for p in (s_midi, a_m) if p is not None}
+                a_v, t_v, b_v, avoided = _choose_satb_voicing(
+                    s_midi,
+                    chord_pcs,
+                    r_pc,
+                    fixed_alto=a_m if (a_m is not None and 52 <= a_m <= s_midi) else None,
                     prev_four=prev_four,
                 )
             else:
@@ -357,8 +493,8 @@ def _extract_four_voice_timeline(
                         bass_pc = all_acc_pitches[0] % 12
                         chord_pcs = {p % 12 for p in all_acc_pitches}
                 if not chord_pcs:
-                    chord_pcs, prev_root = _pick_harmonized_chord(s_midi, triads, is_final, prev_root)
-                    bass_pc = prev_root
+                    sp_i = 1 if (use_half_bar and off >= half_split) else 0
+                    chord_pcs, bass_pc = span_chords.get(sp_i, (triads[0][1], triads[0][2]))
 
                 a_v, t_v, b_v, avoided = _choose_satb_voicing(
                     s_midi,
@@ -469,6 +605,8 @@ def _build_part_from_timeline(
     spec: _PartSpec,
     timelines: list[_MeasureTimeline],
     score_key: key.Key,
+    *,
+    style: str = "classic",
 ) -> stream.Part:
     part = stream.Part(id=spec.part_id)
     part.partName = spec.name
@@ -477,6 +615,10 @@ def _build_part_from_timeline(
     inst.partName = spec.name
     inst.partAbbreviation = spec.abbrev
     part.insert(0, inst)
+
+    total_bars = max(1, len(timelines))
+    is_accompanying_voice = spec.with_lyrics and spec.voice_slot in ("a", "t", "b")
+    is_low_voice = spec.with_lyrics and spec.voice_slot in ("t", "b")
 
     for idx, tl in enumerate(timelines):
         m = stream.Measure(number=tl.number)
@@ -490,6 +632,59 @@ def _build_part_from_timeline(
                 m.insert(0, meter.TimeSignature(tl.ts_ratio))
             if tl.key_sharps is not None:
                 m.insert(0, key.KeySignature(tl.key_sharps))
+
+        total_ql = sum(ev.ql for ev in tl.events) or 4.0
+
+        # Estilo 'progressive': estrofa 1 a 2 voces (S+C), estrofa 2 con colchón T+B, segunda mitad Tutti
+        if style == "progressive" and total_bars >= 8 and is_low_voice:
+            ratio = idx / total_bars
+            if ratio < 0.25:
+                m.insert(0.0, note.Rest(quarterLength=total_ql))
+                part.append(m)
+                continue
+            if ratio < 0.50:
+                first_s = next((ev for ev in tl.events if not ev.is_rest), None)
+                if first_s is None:
+                    m.insert(0.0, note.Rest(quarterLength=total_ql))
+                else:
+                    raw_m = (first_s.t or 55) if spec.voice_slot == "t" else (first_s.b or 48)
+                    n_pad = _midi_to_note(_clamp_to_range(raw_m, *spec.midi_range), total_ql, score_key)
+                    if idx == int(total_bars * 0.25) or idx % 4 == 0:
+                        n_pad.addLyric("mm")
+                    m.insert(0.0, n_pad)
+                part.append(m)
+                continue
+
+        # Estilo 'melody_pad': C, T y B sostienen acordes largos suaves ('mm') por compás mientras S canta la letra
+        if style == "melody_pad" and is_accompanying_voice:
+            first_s = next((ev for ev in tl.events if not ev.is_rest), None)
+            if first_s is None:
+                m.insert(0.0, note.Rest(quarterLength=total_ql))
+            else:
+                slot_val = (
+                    (first_s.a or 62)
+                    if spec.voice_slot == "a"
+                    else ((first_s.t or 55) if spec.voice_slot == "t" else (first_s.b or 48))
+                )
+                n_pad = _midi_to_note(_clamp_to_range(slot_val, *spec.midi_range), total_ql, score_key)
+                if idx == 0 or idx % 4 == 0:
+                    n_pad.addLyric("mm")
+                m.insert(0.0, n_pad)
+            part.append(m)
+            continue
+
+        # Estilo 'modal_open': el Bajo sostiene pedales abiertos por compás
+        if style == "modal_open" and spec.with_lyrics and spec.voice_slot == "b":
+            first_s = next((ev for ev in tl.events if not ev.is_rest), None)
+            if first_s is None:
+                m.insert(0.0, note.Rest(quarterLength=total_ql))
+            else:
+                n_ped = _midi_to_note(_clamp_to_range(first_s.b or 48, *spec.midi_range), total_ql, score_key)
+                if first_s.lyrics:
+                    n_ped.lyrics.append(deepcopy(first_s.lyrics[0]))
+                m.insert(0.0, n_ped)
+            part.append(m)
+            continue
 
         if spec.voice_slot == "horn_pad":
             # La trompa sostiene un pedal armónico suave por compás usando la primera nota de Tenor/Alto
@@ -577,6 +772,7 @@ def arrange_score(
     *,
     preset: str = "satb",
     transpose_semitones: int = 0,
+    style: str = "classic",
 ) -> ArrangementSummary:
     """Adapta un MusicXML a cualquiera de los presets definidos en `PRESETS`."""
     if preset not in PRESETS:
@@ -584,12 +780,13 @@ def arrange_score(
     if not -12 <= transpose_semitones <= 12:
         raise ValueError("La transposición debe estar entre -12 y +12 semitonos.")
 
+    eff_style = style if style in CHORAL_STYLES else "classic"
     preset_meta = PRESETS[preset]
     src = converter.parse(str(in_xml))
     if transpose_semitones != 0:
         src = src.transpose(interval.Interval(transpose_semitones))
 
-    timelines, score_key, mode, parallels_avoided, accomp_parts = _extract_four_voice_timeline(src)
+    timelines, score_key, mode, parallels_avoided, accomp_parts = _extract_four_voice_timeline(src, style=eff_style)
 
     out_score = stream.Score()
     out_score.metadata = metadata.Metadata()
@@ -601,7 +798,7 @@ def arrange_score(
 
     specs = _specs_for_preset(preset)
     for sp in specs:
-        out_score.insert(0, _build_part_from_timeline(sp, timelines, score_key))
+        out_score.insert(0, _build_part_from_timeline(sp, timelines, score_key, style=eff_style))
 
     # Para SATB + acompañamiento, conservar el acompañamiento original o generar piano armónico
     if preset == "satb_accomp":

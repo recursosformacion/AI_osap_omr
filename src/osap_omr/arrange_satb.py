@@ -70,7 +70,7 @@ def _pitches_at_offset(m: stream.Measure | None, target_offset: float) -> list[i
 def _diatonic_triads(score_key: key.Key) -> list[tuple[int, set[int], int]]:
     """Devuelve lista de `(prioridad, {pcs}, fundamental_pc)` para los grados diatónicos principales."""
     scale_pitches = [p.pitchClass for p in score_key.getPitches()[:7]]
-    # Grados: I(0), IV(3), V(4), vi(5), ii(1), iii(2)
+    # Grados: I(0), V(4), IV(3), vi(5), ii(1), iii(2)
     order = [(0, 10), (4, 9), (3, 8), (5, 6), (1, 5), (2, 3)]
     triads: list[tuple[int, set[int], int]] = []
     for deg, weight in order:
@@ -79,6 +79,96 @@ def _diatonic_triads(score_key: key.Key) -> list[tuple[int, set[int], int]]:
         fifth = scale_pitches[(deg + 4) % 7]
         triads.append((weight, {root, third, fifth}, root))
     return triads
+
+
+# Transiciones armónicas funcionales (índice en `triads`: 0=I, 1=V, 2=IV, 3=vi, 4=ii, 5=iii)
+_FUNC_TRANSITIONS: dict[tuple[int, int], float] = {
+    (0, 2): 3.0,  # I -> IV
+    (0, 1): 2.8,  # I -> V
+    (0, 3): 2.5,  # I -> vi
+    (0, 4): 2.0,  # I -> ii
+    (2, 1): 4.0,  # IV -> V
+    (2, 0): 2.5,  # IV -> I (plagal)
+    (2, 4): 2.0,  # IV -> ii
+    (4, 1): 4.2,  # ii -> V
+    (3, 4): 3.2,  # vi -> ii
+    (3, 2): 3.0,  # vi -> IV
+    (3, 1): 2.0,  # vi -> V
+    (1, 0): 4.5,  # V -> I (cadencia auténtica)
+    (1, 3): 2.4,  # V -> vi (cadencia rota)
+    (5, 3): 2.5,  # iii -> vi
+    (5, 2): 2.2,  # iii -> IV
+}
+
+
+def pick_chord_for_span(
+    span_notes: list[tuple[float, float, int]],
+    triads: list[tuple[int, set[int], int]],
+    *,
+    prev_deg_idx: int | None,
+    cadence_role: str | None = None,  # "tonic" | "dominant" | "predominant" | None
+    style: str = "classic",
+    extra_pcs: set[int] | None = None,
+) -> tuple[set[int], int, int]:
+    """Elige el acorde más musical para un tramo (compás o medio compás) ignorando notas de paso.
+
+    `span_notes`: lista de `(offset_in_measure, ql, midi_pitch)`.
+    Devuelve `(chord_pcs, bass_pc, deg_idx)`.
+    """
+    if not triads:
+        return ({0, 4, 7}, 0, 0)
+
+    # Ponderar cada nota del tramo: tiempos fuertes y duraciones largas mandan sobre notas de paso
+    pc_weights: dict[int, float] = {}
+    for off, ql, midi_v in span_notes:
+        pc = midi_v % 12
+        beat_weight = 2.4 if (abs(off) < 0.05 or abs(off - 2.0) < 0.05) else (1.4 if ql >= 1.0 else 0.65)
+        pc_weights[pc] = pc_weights.get(pc, 0.0) + max(0.35, ql) * beat_weight
+
+    if extra_pcs:
+        for epc in extra_pcs:
+            pc_weights[epc] = pc_weights.get(epc, 0.0) + 2.8
+
+    best_idx = 0
+    best_score = -1e9
+    for idx, (base_w, pcs, _root) in enumerate(triads):
+        # Cobertura ponderada de las notas estructurales del tramo
+        hit = sum(w for pc, w in pc_weights.items() if pc in pcs)
+        miss = sum(w for pc, w in pc_weights.items() if pc not in pcs)
+        sc = hit * 3.0 - miss * 1.4 + base_w * 0.35
+
+        # Progresión funcional desde el acorde anterior
+        if prev_deg_idx is not None:
+            if idx == prev_deg_idx:
+                sc += 0.6 if style == "modal_open" else -0.4
+            else:
+                sc += _FUNC_TRANSITIONS.get((prev_deg_idx, idx), 0.0)
+
+        # Cadencias de frase reales
+        if cadence_role == "tonic" and idx == 0:
+            sc += 9.0
+        elif cadence_role == "dominant" and idx == 1:
+            sc += 7.5
+        elif cadence_role == "predominant" and idx in (2, 4):
+            sc += 3.5
+
+        # En estilo modal/folk, favorecer I, IV, vi y pedal de tónica sobre dominantes cerradas
+        if style == "modal_open":
+            if idx in (0, 2, 3):
+                sc += 1.8
+            elif idx == 1:
+                sc -= 1.5
+
+        if sc > best_score:
+            best_score = sc
+            best_idx = idx
+
+    _, chosen_pcs, root_pc = triads[best_idx]
+    pcs_out = set(chosen_pcs)
+    # Añadir la 7ª menor en cadencia dominante (V7) en estilo clásico/progresivo
+    if best_idx == 1 and cadence_role == "dominant" and style != "modal_open":
+        pcs_out.add((root_pc + 10) % 12)
+    return pcs_out, root_pc, best_idx
 
 
 def _pick_harmonized_chord(

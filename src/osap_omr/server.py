@@ -971,15 +971,16 @@ def create_app(work_root: Path | None = None) -> FastAPI:
 
     @app.get("/v1/arrange/presets")
     def get_arrange_presets() -> dict[str, Any]:
-        from osap_omr.arranger import list_presets
+        from osap_omr.arranger import list_presets, list_styles
 
-        return {"presets": list_presets()}
+        return {"presets": list_presets(), "styles": list_styles()}
 
     @app.post("/v1/arrange")
     async def arrange_endpoint(
         file: Annotated[UploadFile, File(...)],
         preset: Annotated[str, Form()] = "satb",
         transpose_semitones: Annotated[int, Form()] = 0,
+        style: Annotated[str, Form()] = "classic",
     ) -> FileResponse:
         from osap_omr.arranger import PRESETS, arrange_score
 
@@ -1002,6 +1003,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
                 out_path,
                 preset=preset,
                 transpose_semitones=transpose_semitones,
+                style=style,
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"No se pudo adaptar la partitura: {exc}") from exc
