@@ -58,6 +58,16 @@ class VisualVerifySummary:
                 }
                 for r in sorted(self.results, key=lambda x: x.optical_score)[:15]
             ],
+            "measure_scores": [
+                {
+                    "p": r.part_index,
+                    "m": r.measure_number,
+                    "s": round(r.optical_score, 1),
+                    "susp": r.suspicious,
+                    "h": r.hints[:2],
+                }
+                for r in self.results
+            ],
         }
 
 

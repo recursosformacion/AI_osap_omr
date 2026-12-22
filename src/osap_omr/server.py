@@ -29,6 +29,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
+from osap_omr.confidence_map import build_confidence_map
 from osap_omr.correction_memory import apply_learned_corrections, get_learning_stats
 from osap_omr.deep_study import (
     assess_deep_study,
@@ -868,6 +869,35 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             return review_musicxml(Path(state.musicxml_path), classical_counterpoint=classical_counterpoint)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"No se pudo revisar la partitura: {exc}") from exc
+
+    @app.get("/v1/jobs/{job_id}/confidence-map")
+    def get_job_confidence_map(
+        job_id: str,
+        classical_counterpoint: Annotated[bool, Query()] = False,
+    ) -> dict[str, Any]:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        vis_data: dict[str, Any] | None = None
+        if isinstance(state.summary, dict) and isinstance(state.summary.get("visual_verification"), dict):
+            vis_data = state.summary["visual_verification"]
+        else:
+            rep_path = manager.work_root / job_id / "audit_report.json"
+            if rep_path.is_file():
+                try:
+                    raw = json.loads(rep_path.read_text(encoding="utf-8"))
+                    if isinstance(raw.get("visual_verification"), dict):
+                        vis_data = raw["visual_verification"]
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            return build_confidence_map(
+                Path(state.musicxml_path),
+                visual_verification=vis_data,
+                classical_counterpoint=classical_counterpoint,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudo generar el mapa de confianza: {exc}") from exc
 
     @app.get("/v1/jobs/{job_id}/video")
     def get_job_video(
