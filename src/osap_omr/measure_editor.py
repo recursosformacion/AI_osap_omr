@@ -8,6 +8,7 @@ from typing import Any
 
 from music21 import chord, clef, converter, duration, key, meter, note, pitch, stream
 
+from osap_omr.correction_memory import record_user_correction
 from osap_omr.visual_verify import _img_to_b64_png, _render_single_measure_verovio
 
 
@@ -128,6 +129,29 @@ def update_measure_events(
     voices = list(m.voices)
     container: stream.Stream = voices[0] if voices else m
 
+    # Capturar estado previo del compás para aprendizaje continuo de correcciones
+    before_events: list[dict[str, Any]] = []
+    for old_el in container.notesAndRests:
+        old_ql = round(float(old_el.duration.quarterLength), 3)
+        if old_ql <= 0:
+            continue
+        old_lyr = str(old_el.lyrics[0].text or "") if getattr(old_el, "lyrics", None) else ""
+        if isinstance(old_el, note.Rest):
+            before_events.append({"kind": "rest", "pitch": "", "duration_ql": old_ql, "lyric": ""})
+        elif isinstance(old_el, note.Note):
+            before_events.append(
+                {"kind": "note", "pitch": old_el.pitch.nameWithOctave, "duration_ql": old_ql, "lyric": old_lyr}
+            )
+        elif isinstance(old_el, chord.Chord) and old_el.pitches:
+            before_events.append(
+                {
+                    "kind": "chord",
+                    "pitch": " ".join(p.nameWithOctave for p in old_el.pitches),
+                    "duration_ql": old_ql,
+                    "lyric": old_lyr,
+                }
+            )
+
     # Eliminar notas/silencios existentes conservando claves, armaduras, compases y barras
     for el in list(container.notesAndRests):
         container.remove(el)
@@ -162,6 +186,17 @@ def update_measure_events(
     dst_xml.parent.mkdir(parents=True, exist_ok=True)
     score.write("musicxml", fp=str(dst_xml))
 
+    # Registrar la corrección del usuario en la memoria de aprendizaje OMR
+    learned_info = record_user_correction(
+        part_name=str(part.partName or f"Parte {part_index}"),
+        measure_number=int(measure_number),
+        clef_sign=str(getattr(cur_clef, "sign", "G") or "G") if cur_clef is not None else "G",
+        key_sharps=int(cur_ks.sharps) if cur_ks is not None else 0,
+        time_sig=cur_ts.ratioString if cur_ts is not None else "4/4",
+        before_events=before_events,
+        after_events=events,
+    )
+
     # Re-renderizar solo el compás editado con Verovio (<0.2s)
     tk = _get_verovio_toolkit()
     has_explicit_meter = m.timeSignature is not None
@@ -186,4 +221,5 @@ def update_measure_events(
         "actual_ql": actual_ql,
         "rhythm_ok": abs(actual_ql - expected_ql) <= 0.02,
         "rendered_b64": _img_to_b64_png(ren_img),
+        "learning": learned_info,
     }

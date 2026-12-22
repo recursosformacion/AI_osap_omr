@@ -29,7 +29,13 @@ from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
-from osap_omr.deep_study import assess_deep_study, render_musicxml_to_pdf, run_deep_study_on_job
+from osap_omr.correction_memory import apply_learned_corrections, get_learning_stats
+from osap_omr.deep_study import (
+    assess_deep_study,
+    render_musicxml_to_pdf,
+    repair_vocal_octave_outliers,
+    run_deep_study_on_job,
+)
 from osap_omr.engines import run_engine_batch
 from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
 from osap_omr.measure_editor import read_measure_events, update_measure_events
@@ -471,6 +477,8 @@ class OmrJobManager:
             pdf_path=pdf_path,
             pdf_dpi=300,
         )
+        repair_vocal_octave_outliers(assembled_xml)
+        apply_learned_corrections(assembled_xml)
         report = audit_musicxml(assembled_xml)
 
         vis_dict: dict[str, Any] | None = None
@@ -531,7 +539,11 @@ def create_app(work_root: Path | None = None) -> FastAPI:
 
     @app.get("/v1/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "queue_pending": manager.pending_count()}
+        return {"status": "ok", "queue_pending": manager.pending_count(), "learning": get_learning_stats()}
+
+    @app.get("/v1/learning/stats")
+    def learning_stats() -> dict[str, Any]:
+        return get_learning_stats()
 
     @app.post("/v1/jobs", status_code=202)
     async def create_job(

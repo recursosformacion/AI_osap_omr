@@ -13,6 +13,7 @@ from music21 import converter, note
 from PIL import Image, ImageFilter, ImageOps
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
+from osap_omr.correction_memory import apply_learned_corrections
 from osap_omr.engines import run_engine_batch
 from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
 from osap_omr.metadata_ocr import ScoreMetadata
@@ -112,17 +113,62 @@ def _staff_xml_quality(xml_path: Path) -> tuple[int, int]:
         return (999, 0)
 
 
+# Tesituras extremas por cuerda: fuera de estos límites una nota en coro es casi seguro un error de octava OMR
+_EXTREME_VOCAL_RANGES: dict[str, tuple[int, int]] = {
+    "Soprano": (57, 83),  # A3 .. B5
+    "Mezzosoprano": (55, 80),  # G3 .. G#5
+    "Contralto": (52, 76),  # E3 .. E5
+    "Alto": (52, 76),
+    "Tenor": (45, 72),  # A2 .. C5
+    "Bajo": (36, 67),  # C2 .. G4
+    "Bass": (36, 67),
+}
+
+
 def repair_vocal_octave_outliers(xml_path: Path) -> int:
-    """Corrige notas aisladas en partes vocales que saltan >= 11 semitonos fuera de su tesitura."""
+    """Corrige errores de octava en partes vocales:
+
+    1. Pasada de tesitura extrema: notas estrictamente fuera del rango físico/habitual de la cuerda
+       (incluso cuando van varias seguidas en el mismo compás, típico en sistemas apretados de 6 pentagramas)
+       se desplazan ±12/±24 semitonos hacia la mediana de la voz.
+    2. Pasada de saltos aislados: notas fuera de la zona cómoda con salto >= 11 semitonos respecto a sus vecinas.
+    """
     score = converter.parse(str(xml_path), forceSource=True)
     fixes = 0
     for part in score.parts:
         pname = str(part.partName or "")
         rng = VOCAL_RANGES_MIDI.get(pname)
-        if rng is None:
+        ext = _EXTREME_VOCAL_RANGES.get(pname)
+        if rng is None and ext is None:
             continue
-        lo, hi = rng
+        lo, hi = rng if rng is not None else ext  # type: ignore[misc]
+        ext_lo, ext_hi = ext if ext is not None else (lo - 3, hi + 3)
+
         notes = [n for n in part.recurse().notes if isinstance(n, note.Note)]
+        if not notes:
+            continue
+        in_range_midis = [int(n.pitch.midi) for n in notes if ext_lo <= int(n.pitch.midi) <= ext_hi]
+        part_med = float(np.median(in_range_midis)) if in_range_midis else (lo + hi) / 2.0
+
+        # Pasada 1: corregir cualquier nota fuera de tesitura extrema (aunque haya varias consecutivas)
+        for n in notes:
+            midi = int(n.pitch.midi)
+            if ext_lo <= midi <= ext_hi:
+                continue
+            best_cand = midi
+            best_dist = abs(midi - part_med)
+            for shift in (-24, -12, 12, 24):
+                cand = midi + shift
+                if ext_lo <= cand <= ext_hi:
+                    d = abs(cand - part_med)
+                    if d < best_dist:
+                        best_dist = d
+                        best_cand = cand
+            if best_cand != midi:
+                n.pitch.midi = best_cand
+                fixes += 1
+
+        # Pasada 2: saltos aislados >= 11 semitonos fuera de la zona cómoda
         for idx, n in enumerate(notes):
             midi = int(n.pitch.midi)
             if lo <= midi <= hi:
@@ -214,6 +260,10 @@ def run_deep_study_on_job(
                     staves_improved += 1
 
     assembled_xml = job_dir / f"{pdf_path.stem}_assembled.musicxml"
+    backup_xml = job_dir / f"{pdf_path.stem}_assembled_pre_deep.musicxml"
+    if assembled_xml.is_file():
+        backup_xml.write_bytes(assembled_xml.read_bytes())
+
     asm = assemble_score(
         staff_results,
         assembled_xml,
@@ -225,7 +275,19 @@ def run_deep_study_on_job(
         pdf_dpi=300,
     )
     octave_fixes = repair_vocal_octave_outliers(assembled_xml)
+    apply_learned_corrections(assembled_xml)
     new_report = audit_musicxml(assembled_xml)
+
+    # No aceptar un re-ensamblado que empeore la exactitud rítmica previa sin aportar mejoras de octava
+    if (
+        backup_xml.is_file()
+        and new_report.rhythm_accuracy_pct < prev_report.rhythm_accuracy_pct - 0.05
+        and octave_fixes == 0
+    ):
+        assembled_xml.write_bytes(backup_xml.read_bytes())
+        octave_fixes = repair_vocal_octave_outliers(assembled_xml)
+        new_report = audit_musicxml(assembled_xml)
+    backup_xml.unlink(missing_ok=True)
 
     diff_html: Path | None = None
     vis_dict: dict[str, Any] | None = None

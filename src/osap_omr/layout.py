@@ -268,21 +268,27 @@ def crop_staff_images(
     crops: list[StaffCrop] = []
     for sys_band in systems:
         sys_measure_bounds = detect_system_measure_bounds(gray_arr, sys_band)
+        tight_system = len(sys_band.staves) >= 5
         for s_idx, st in enumerate(sys_band.staves):
             pos = flat_pos[st.index]
-            pad = round(st.line_spacing * 4.5)
+            pad = round(st.line_spacing * (3.2 if tight_system else 4.5))
 
             # No invadir el pentagrama superior ni inferior en el recorte para OMR musical
             y0 = max(0, st.y_top - pad)
             if pos > 0:
                 prev_st = all_staves[pos - 1]
-                mid_up = (prev_st.y_bottom + st.y_top) // 2
+                gap_up = max(0, st.y_top - prev_st.y_bottom)
+                # En sistemas apretados (>= 5 pentagramas), dejar más margen al pentagrama superior para no recoger sus letras/notas
+                ratio_up = 0.56 if tight_system else 0.50
+                mid_up = prev_st.y_bottom + round(gap_up * ratio_up)
                 y0 = max(y0, mid_up)
 
             y1 = min(h, st.y_bottom + pad)
             next_st = all_staves[pos + 1] if pos + 1 < len(all_staves) else None
             if next_st is not None:
-                mid_down = (st.y_bottom + next_st.y_top) // 2
+                gap_down = max(0, next_st.y_top - st.y_bottom)
+                ratio_down = 0.44 if tight_system else 0.50
+                mid_down = st.y_bottom + round(gap_down * ratio_down)
                 y1 = min(y1, mid_down)
 
             # Banda de letra completa sobre la página original (sin cortar las letras por la mitad)
