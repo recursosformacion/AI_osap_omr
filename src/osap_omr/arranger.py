@@ -268,7 +268,7 @@ def _extract_four_voice_timeline(
     src: stream.Score,
     *,
     style: str = "classic",
-) -> tuple[list[_MeasureTimeline], key.Key, str, int, list[stream.Part]]:
+) -> tuple[list[_MeasureTimeline], key.Key, str, int, list[stream.Part], int | None]:
     """Extrae una línea temporal uniforme de 4 pilares armónicos `(S, A, T, B)` desde cualquier Score.
 
     Soporta 5 estrategias automáticas según la partitura origen:
@@ -478,8 +478,8 @@ def _extract_four_voice_timeline(
                     v2_pitches = _pitches_at_offset(v2_measures[idx], off)
                     if v2_pitches:
                         cand = v2_pitches[-1]
-                        if 52 <= cand <= s_midi:
-                            fixed_alto = cand
+                        if 50 <= cand <= s_midi + 2:
+                            fixed_alto = min(cand, s_midi)
 
                 chord_pcs = set()
                 bass_pc: int | None = None
@@ -513,7 +513,18 @@ def _extract_four_voice_timeline(
 
         timelines.append(_MeasureTimeline(number=m_num, ts_ratio=ts_ratio, key_sharps=ks_val, events=events))
 
-    return timelines, score_key, mode, parallels_avoided, accomp_parts
+    # Si existe una 2ª voz que entra más tarde (ej. Cançó a la Verge: Voz 2 entra en compás 11),
+    # devolver ese compás de entrada para que el estilo 'progressive' abra a 4 voces exactamente ahí.
+    v2_entry_idx: int | None = None
+    if v2_measures:
+        first_v2 = next(
+            (i for i, vm in enumerate(v2_measures) if len(list(vm.recurse().notes)) > 0),
+            None,
+        )
+        if first_v2 is not None and first_v2 >= 3:
+            v2_entry_idx = first_v2
+
+    return timelines, score_key, mode, parallels_avoided, accomp_parts, v2_entry_idx
 
 
 @dataclass(frozen=True)
@@ -607,6 +618,7 @@ def _build_part_from_timeline(
     score_key: key.Key,
     *,
     style: str = "classic",
+    v2_entry_idx: int | None = None,
 ) -> stream.Part:
     part = stream.Part(id=spec.part_id)
     part.partName = spec.name
@@ -635,25 +647,32 @@ def _build_part_from_timeline(
 
         total_ql = sum(ev.ql for ev in tl.events) or 4.0
 
-        # Estilo 'progressive': estrofa 1 a 2 voces (S+C), estrofa 2 con colchón T+B, segunda mitad Tutti
+        # Estilo 'progressive': si hay entrada real de Voz 2 (ej. compás 11 en Cançó a la Verge),
+        # respeta unísono/dúo hasta esa entrada y abre a 4 voces completas justo cuando entra Voz 2;
+        # si no, crece por secciones (25 % dúo -> 25 % colchón -> 50 % Tutti).
         if style == "progressive" and total_bars >= 8 and is_low_voice:
-            ratio = idx / total_bars
-            if ratio < 0.25:
+            if v2_entry_idx is not None and idx < v2_entry_idx:
                 m.insert(0.0, note.Rest(quarterLength=total_ql))
                 part.append(m)
                 continue
-            if ratio < 0.50:
-                first_s = next((ev for ev in tl.events if not ev.is_rest), None)
-                if first_s is None:
+            if v2_entry_idx is None:
+                ratio = idx / total_bars
+                if ratio < 0.25:
                     m.insert(0.0, note.Rest(quarterLength=total_ql))
-                else:
-                    raw_m = (first_s.t or 55) if spec.voice_slot == "t" else (first_s.b or 48)
-                    n_pad = _midi_to_note(_clamp_to_range(raw_m, *spec.midi_range), total_ql, score_key)
-                    if idx == int(total_bars * 0.25) or idx % 4 == 0:
-                        n_pad.addLyric("mm")
-                    m.insert(0.0, n_pad)
-                part.append(m)
-                continue
+                    part.append(m)
+                    continue
+                if ratio < 0.50:
+                    first_s = next((ev for ev in tl.events if not ev.is_rest), None)
+                    if first_s is None:
+                        m.insert(0.0, note.Rest(quarterLength=total_ql))
+                    else:
+                        raw_m = (first_s.t or 55) if spec.voice_slot == "t" else (first_s.b or 48)
+                        n_pad = _midi_to_note(_clamp_to_range(raw_m, *spec.midi_range), total_ql, score_key)
+                        if idx == int(total_bars * 0.25) or idx % 4 == 0:
+                            n_pad.addLyric("mm")
+                        m.insert(0.0, n_pad)
+                    part.append(m)
+                    continue
 
         # Estilo 'melody_pad': C, T y B sostienen acordes largos suaves ('mm') por compás mientras S canta la letra
         if style == "melody_pad" and is_accompanying_voice:
@@ -786,7 +805,9 @@ def arrange_score(
     if transpose_semitones != 0:
         src = src.transpose(interval.Interval(transpose_semitones))
 
-    timelines, score_key, mode, parallels_avoided, accomp_parts = _extract_four_voice_timeline(src, style=eff_style)
+    timelines, score_key, mode, parallels_avoided, accomp_parts, v2_entry_idx = _extract_four_voice_timeline(
+        src, style=eff_style
+    )
 
     out_score = stream.Score()
     out_score.metadata = metadata.Metadata()
@@ -798,7 +819,9 @@ def arrange_score(
 
     specs = _specs_for_preset(preset)
     for sp in specs:
-        out_score.insert(0, _build_part_from_timeline(sp, timelines, score_key, style=eff_style))
+        out_score.insert(
+            0, _build_part_from_timeline(sp, timelines, score_key, style=eff_style, v2_entry_idx=v2_entry_idx)
+        )
 
     # Para SATB + acompañamiento, conservar el acompañamiento original o generar piano armónico
     if preset == "satb_accomp":
