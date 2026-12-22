@@ -53,7 +53,12 @@ from osap_omr.score_viewer import build_synced_score_svg
 from osap_omr.unroll_repeats import unroll_musicxml
 from osap_omr.video_synth import synthesize_all_voices_video_pack, synthesize_rehearsal_video
 from osap_omr.visual_verify import repair_suspicious_measures_via_optical_diff, run_visual_verification
-from osap_omr.vocal_synth import is_fluidsynth_available, list_synth_parts, synthesize_score_audio
+from osap_omr.vocal_synth import (
+    is_fluidsynth_available,
+    list_synth_parts,
+    synthesize_measure_clip,
+    synthesize_score_audio,
+)
 
 
 @dataclass
@@ -931,25 +936,65 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
             raise HTTPException(status_code=404, detail="MusicXML no disponible")
         vis_data: dict[str, Any] | None = None
-        if isinstance(state.summary, dict) and isinstance(state.summary.get("visual_verification"), dict):
-            vis_data = state.summary["visual_verification"]
-        else:
+        opt_rep_data: dict[str, Any] | None = None
+        rep_rep_data: dict[str, Any] | None = None
+        summary_src = state.summary if isinstance(state.summary, dict) else None
+        if summary_src is None:
             rep_path = manager.work_root / job_id / "audit_report.json"
             if rep_path.is_file():
                 try:
-                    raw = json.loads(rep_path.read_text(encoding="utf-8"))
-                    if isinstance(raw.get("visual_verification"), dict):
-                        vis_data = raw["visual_verification"]
+                    summary_src = json.loads(rep_path.read_text(encoding="utf-8"))
                 except Exception:  # noqa: BLE001
-                    pass
+                    summary_src = None
+        if isinstance(summary_src, dict):
+            vis_data = summary_src.get("visual_verification") if isinstance(summary_src.get("visual_verification"), dict) else None
+            opt_rep_data = summary_src.get("optical_auto_repairs") if isinstance(summary_src.get("optical_auto_repairs"), dict) else None
+            rep_rep_data = summary_src.get("repeat_repairs") if isinstance(summary_src.get("repeat_repairs"), dict) else None
         try:
             return build_confidence_map(
                 Path(state.musicxml_path),
                 visual_verification=vis_data,
+                optical_auto_repairs=opt_rep_data,
+                repeat_repairs=rep_rep_data,
                 classical_counterpoint=classical_counterpoint,
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"No se pudo generar el mapa de confianza: {exc}") from exc
+
+    @app.get("/v1/jobs/{job_id}/measure-audio")
+    def get_job_measure_audio(
+        job_id: str,
+        measure: Annotated[int, Query(ge=1)],
+        part_index: Annotated[int | None, Query(ge=1)] = None,
+        mode: Annotated[str, Query()] = "focus",
+        context: Annotated[int, Query(ge=0, le=3)] = 1,
+        bpm: Annotated[float | None, Query(ge=30.0, le=220.0)] = None,
+    ) -> FileResponse:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        src_xml = Path(state.musicxml_path)
+        job_dir = manager.work_root / job_id
+        tag = f"clip_m{measure}_p{part_index or 0}_{mode}_c{context}_b{int(bpm) if bpm else 0}"
+        target = job_dir / "audio" / f"{tag}.mp3"
+        if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
+            try:
+                actual = synthesize_measure_clip(
+                    src_xml,
+                    target,
+                    measure_number=measure,
+                    part_index=part_index,
+                    mode=mode,
+                    context_bars=context,
+                    audio_format="mp3",
+                    bpm_override=bpm,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"Error sintetizando clip de compás: {exc}") from exc
+        else:
+            actual = target
+        media = "audio/mpeg" if actual.suffix.lower() == ".mp3" else "audio/wav"
+        return FileResponse(str(actual), media_type=media, filename=actual.name)
 
     @app.get("/v1/jobs/{job_id}/video")
     def get_job_video(

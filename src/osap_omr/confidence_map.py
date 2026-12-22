@@ -45,6 +45,8 @@ def build_confidence_map(
     xml_path: Path,
     *,
     visual_verification: dict[str, Any] | None = None,
+    optical_auto_repairs: dict[str, Any] | None = None,
+    repeat_repairs: dict[str, Any] | None = None,
     classical_counterpoint: bool = False,
 ) -> dict[str, Any]:
     """Construye el mapa de confianza 🟢/🟡/🔴 por `(parte, compás)` en 3 ejes."""
@@ -187,9 +189,77 @@ def build_confidence_map(
             }
         )
 
+    # Paso 6: Informe final de calidad (historial transparente de comprobaciones)
+    findings = review.get("findings") or []
+    tessitura_findings = [
+        f for f in findings if str(f.get("category") or "").lower() in ("tessitura", "range", "tesitura")
+        or "tesitura" in str(f.get("title") or "").lower()
+    ]
+    harmonic_errors = sum(1 for f in findings if f.get("severity") == "error")
+    harmonic_warns = sum(1 for f in findings if f.get("severity") == "warning")
+
+    opt_mean = (
+        round(float(visual_verification.get("mean_optical_score", 0.0)), 1)
+        if isinstance(visual_verification, dict) and has_optical
+        else None
+    )
+    opt_red = axes["optical"]["red"]
+    opt_status = "na" if not has_optical else ("ok" if opt_red == 0 else ("warn" if opt_red <= 3 else "fail"))
+    opt_text = (
+        "No aplicable (MusicXML importado directamente)"
+        if not has_optical
+        else (f"Superada ({opt_mean}% media)" if opt_red == 0 else f"{opt_mean}% media · {opt_red} compás(es) bajo umbral")
+    )
+
+    rhy_red = axes["rhythm"]["red"]
+    rhy_status = "ok" if rhy_red == 0 else ("warn" if rhy_red <= 2 else "fail")
+    rhy_text = (
+        f"Superada ({audit.rhythm_accuracy_pct}% exactitud)"
+        if rhy_red == 0
+        else f"{audit.rhythm_accuracy_pct}% exactitud · {rhy_red} compás(es) con desajuste"
+    )
+
+    harm_status = "ok" if harmonic_errors == 0 and harmonic_warns == 0 else ("warn" if harmonic_errors == 0 else "fail")
+    harm_text = (
+        "Superada (sin incidencias)"
+        if harm_status == "ok"
+        else f"{harmonic_errors} error(es) · {harmonic_warns} aviso(s)"
+    )
+
+    tes_cnt = len(tessitura_findings)
+    tes_status = "ok" if tes_cnt == 0 else ("warn" if tes_cnt <= 3 else "fail")
+    tes_text = "Superada (todas las voces en rango)" if tes_cnt == 0 else f"{tes_cnt} aviso(s) de tesitura"
+
+    pending_cnt = counts["red"] + counts["yellow"]
+    pend_status = "ok" if pending_cnt == 0 else ("warn" if counts["red"] == 0 else "fail")
+    pend_text = (
+        "0 pendientes"
+        if pending_cnt == 0
+        else f"{pending_cnt} ({counts['red']} probables errores · {counts['yellow']} a revisar)"
+    )
+
+    opt_rep_n = int((optical_auto_repairs or {}).get("repaired", 0) or 0)
+    rep_rep_n = int((repeat_repairs or {}).get("repaired", 0) or 0)
+    twins_n = int((repeat_repairs or {}).get("twin_pairs_found", 0) or 0)
+    auto_text = (
+        f"Superada ({twins_n} pasajes repetidos · {rep_rep_n} reconstruidos · {opt_rep_n} auto-reparados)"
+        if (twins_n or rep_rep_n or opt_rep_n)
+        else "Sin reparaciones automáticas necesarias"
+    )
+
+    quality_report = [
+        {"check": "Comparación óptica (Diff)", "status": opt_status, "summary": opt_text},
+        {"check": "Revisión rítmica", "status": rhy_status, "summary": rhy_text},
+        {"check": "Revisión armónica y melódica", "status": harm_status, "summary": harm_text},
+        {"check": "Tesituras por cuerda", "status": tes_status, "summary": tes_text},
+        {"check": "Compases pendientes de revisión", "status": pend_status, "summary": pend_text},
+        {"check": "Pasajes repetidos y auto-reparación", "status": "ok", "summary": auto_text},
+    ]
+
     return {
         "parts": parts_summary,
         "counts": counts,
         "axes_summary": axes,
         "measures": measures_out,
+        "quality_report": quality_report,
     }

@@ -741,3 +741,55 @@ def synthesize_score_audio(
     wav_out = out_path.with_suffix(".wav") if out_path.suffix.lower() != ".wav" else out_path
     wav_out.write_bytes(wav_bytes)
     return wav_out
+
+
+def synthesize_measure_clip(
+    xml_path: Path,
+    out_path: Path,
+    *,
+    measure_number: int,
+    part_index: int | None = None,
+    mode: str = "focus",
+    context_bars: int = 1,
+    audio_format: str = "mp3",
+    bpm_override: float | None = None,
+    engine: str = "auto",
+) -> Path:
+    """Paso 5 (Comparador auditivo): sintetiza un clip rápido de `compás ± context_bars` (<0,4 s)."""
+    from copy import deepcopy
+
+    score = converter.parse(str(xml_path), forceSource=True)
+    parts = list(score.parts)
+    if not parts:
+        raise ValueError("La partitura no contiene partes.")
+
+    lo_m = max(1, measure_number - max(0, min(3, context_bars)))
+    hi_m = measure_number + max(0, min(3, context_bars))
+
+    sub_score = stream.Score()
+    bpm = bpm_override if (bpm_override and 30.0 <= bpm_override <= 220.0) else _detect_bpm(score)
+    sub_score.insert(0.0, tempo.MetronomeMark(number=bpm))
+
+    for p_idx, p in enumerate(parts, start=1):
+        new_p = stream.Part(id=f"P{p_idx}")
+        new_p.partName = str(p.partName or f"Parte {p_idx}")
+        selected = [m for m in p.getElementsByClass("Measure") if lo_m <= int(m.number) <= hi_m]
+        if not selected:
+            all_ms = list(p.getElementsByClass("Measure"))
+            selected = all_ms[max(0, lo_m - 1) : hi_m]
+        for m in selected:
+            new_p.append(deepcopy(m))
+        sub_score.insert(0.0, new_p)
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_xml = Path(td) / "clip.musicxml"
+        sub_score.write("musicxml", fp=str(tmp_xml))
+        return synthesize_score_audio(
+            tmp_xml,
+            out_path,
+            mode=mode,
+            part_index=part_index,
+            audio_format=audio_format,
+            bpm_override=bpm,
+            engine=engine,
+        )
