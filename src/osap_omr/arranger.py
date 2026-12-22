@@ -647,32 +647,33 @@ def _build_part_from_timeline(
 
         total_ql = sum(ev.ql for ev in tl.events) or 4.0
 
-        # Estilo 'progressive': si hay entrada real de Voz 2 (ej. compás 11 en Cançó a la Verge),
-        # respeta unísono/dúo hasta esa entrada y abre a 4 voces completas justo cuando entra Voz 2;
-        # si no, crece por secciones (25 % dúo -> 25 % colchón -> 50 % Tutti).
-        if style == "progressive" and total_bars >= 8 and is_low_voice:
-            if v2_entry_idx is not None and idx < v2_entry_idx:
+        # Si la partitura original tiene una 2ª voz que entra más tarde (ej. compás 11 en Cançó a la Verge),
+        # respetar el silencio de C, T y B hasta esa entrada en TODOS los estilos corales y abrir a 4 voces ahí.
+        if v2_entry_idx is not None and idx < v2_entry_idx and is_accompanying_voice:
+            m.insert(0.0, note.Rest(quarterLength=total_ql))
+            part.append(m)
+            continue
+
+        # Estilo 'progressive' (cuando no hay entrada diferida de Voz 2):
+        # 25 % dúo S+C -> 25 % colchón T+B -> 50 % Tutti a 4 voces.
+        if style == "progressive" and v2_entry_idx is None and total_bars >= 8 and is_low_voice:
+            ratio = idx / total_bars
+            if ratio < 0.25:
                 m.insert(0.0, note.Rest(quarterLength=total_ql))
                 part.append(m)
                 continue
-            if v2_entry_idx is None:
-                ratio = idx / total_bars
-                if ratio < 0.25:
+            if ratio < 0.50:
+                first_s = next((ev for ev in tl.events if not ev.is_rest), None)
+                if first_s is None:
                     m.insert(0.0, note.Rest(quarterLength=total_ql))
-                    part.append(m)
-                    continue
-                if ratio < 0.50:
-                    first_s = next((ev for ev in tl.events if not ev.is_rest), None)
-                    if first_s is None:
-                        m.insert(0.0, note.Rest(quarterLength=total_ql))
-                    else:
-                        raw_m = (first_s.t or 55) if spec.voice_slot == "t" else (first_s.b or 48)
-                        n_pad = _midi_to_note(_clamp_to_range(raw_m, *spec.midi_range), total_ql, score_key)
-                        if idx == int(total_bars * 0.25) or idx % 4 == 0:
-                            n_pad.addLyric("mm")
-                        m.insert(0.0, n_pad)
-                    part.append(m)
-                    continue
+                else:
+                    raw_m = (first_s.t or 55) if spec.voice_slot == "t" else (first_s.b or 48)
+                    n_pad = _midi_to_note(_clamp_to_range(raw_m, *spec.midi_range), total_ql, score_key)
+                    if idx == int(total_bars * 0.25) or idx % 4 == 0:
+                        n_pad.addLyric("mm")
+                    m.insert(0.0, n_pad)
+                part.append(m)
+                continue
 
         # Estilo 'melody_pad': C, T y B sostienen acordes largos suaves ('mm') por compás mientras S canta la letra
         if style == "melody_pad" and is_accompanying_voice:
