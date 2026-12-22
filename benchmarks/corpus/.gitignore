@@ -1,0 +1,6 @@
+# Ignorar partituras de prueba locales (pueden tener derechos de autor)
+*.pdf
+*.musicxml
+*.mxl
+*.xml
+!README.md
