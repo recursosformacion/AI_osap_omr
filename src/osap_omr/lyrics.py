@@ -127,6 +127,10 @@ def _get_ocr() -> Any:
                 inst = RapidOCR(intra_op_num_threads=threads)
             except (KeyError, TypeError, ValueError):
                 inst = RapidOCR()
+            for op in getattr(getattr(inst, "text_detector", None), "preprocess_op", []) or []:
+                if hasattr(op, "limit_side_len"):
+                    op.limit_type = "max"
+                    op.limit_side_len = 2048
         local.ocr = inst
     return inst
 
@@ -335,64 +339,74 @@ def extract_lyrics_by_measure(
     ocr = _get_ocr()
     pad = 16
 
-    # 1 sola pasada de RapidOCR sobre la franja completa del pentagrama (a resolución nativa 300 DPI).
+    # En franjas muy anchas (>1100 px, relación >5:1), dividir exactamente por la barra de compás
+    # central para evitar que DBNet (RapidOCR) pierda el texto al reescalar la franja completa.
     strip_x0 = max(0, bounds[0] + 2)
     strip_x1 = min(w, bounds[-1] - 2)
     if (strip_x1 - strip_x0) < 20:
         return {}
 
-    strip_gray = img.crop((strip_x0, y0, strip_x1, y1))
-    if float((np.asarray(strip_gray) < 185).mean()) < 0.0015:
-        return {}
-
-    strip_rgb = strip_gray.convert("RGB")
-    # A 300 DPI el texto ya tiene 25-45 px de altura; solo reescalar si la franja es muy pequeña (<80px)
-    scale = 1.4 if strip_rgb.height < 80 else 1.0
-    if scale != 1.0:
-        strip_up = strip_rgb.resize(
-            (max(1, round(strip_rgb.width * scale)), max(1, round(strip_rgb.height * scale))),
-            Image.Resampling.LANCZOS,
-        )
+    chunks: list[tuple[int, int]]
+    if (strip_x1 - strip_x0) > 1100 and n_measures >= 2:
+        mid_x = max(strip_x0 + 20, min(strip_x1 - 20, int(bounds[n_measures // 2])))
+        chunks = [(strip_x0, mid_x), (mid_x, strip_x1)]
     else:
-        strip_up = strip_rgb
-    canvas = Image.new("RGB", (strip_up.width + 2 * pad, strip_up.height + 2 * pad), (255, 255, 255))
-    canvas.paste(strip_up, (pad, pad))
+        chunks = [(strip_x0, strip_x1)]
 
-    result, _ = ocr(np.asarray(canvas), use_cls=False)
-    if not result:
-        return {}
-
-    for box, text, score in result:
-        if float(score) < min_score or not text or _is_non_lyric(str(text)):
+    for cx0, cx1 in chunks:
+        if (cx1 - cx0) < 20:
             continue
-        xs = [(float(pt[0]) - pad) / scale + strip_x0 for pt in box]
-        ys = [(float(pt[1]) - pad) / scale for pt in box]
-        abs_x0 = max(float(strip_x0), min(xs))
-        abs_x1 = min(float(strip_x1), max(xs))
-        yc = sum(ys) / len(ys)
+        strip_gray = img.crop((cx0, y0, cx1, y1))
+        if float((np.asarray(strip_gray) < 185).mean()) < 0.0015:
+            continue
 
-        # Si la caja cruza una barra de compás, repartir cada palabra/sílaba según su X proporcional
-        raw_text = str(text).strip()
-        box_span = max(1.0, abs_x1 - abs_x0)
-        total_len = max(1, len(raw_text))
-        for m_word in re.finditer(r"\S+", raw_text):
-            w_tok = m_word.group(0)
-            if _is_non_lyric(w_tok):
+        strip_rgb = strip_gray.convert("RGB")
+        scale = 1.4 if strip_rgb.height < 80 else 1.0
+        if scale != 1.0:
+            strip_up = strip_rgb.resize(
+                (max(1, round(strip_rgb.width * scale)), max(1, round(strip_rgb.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        else:
+            strip_up = strip_rgb
+        canvas = Image.new("RGB", (strip_up.width + 2 * pad, strip_up.height + 2 * pad), (255, 255, 255))
+        canvas.paste(strip_up, (pad, pad))
+
+        result, _ = ocr(np.asarray(canvas), use_cls=False)
+        if not result:
+            continue
+
+        for box, text, score in result:
+            if float(score) < min_score or not text or _is_non_lyric(str(text)):
                 continue
-            wx0 = abs_x0 + (m_word.start() / total_len) * box_span
-            wx1 = abs_x0 + (m_word.end() / total_len) * box_span
-            x_mid = (wx0 + wx1) / 2.0
-            m_idx = n_measures - 1
-            for idx in range(n_measures):
-                if x_mid < bounds[idx + 1]:
-                    m_idx = idx
-                    break
-            m_x0 = float(bounds[m_idx])
-            m_x1 = float(bounds[m_idx + 1])
-            cell_w = max(1.0, m_x1 - m_x0)
-            bx0 = max(0.0, wx0 - m_x0)
-            bx1 = min(cell_w, wx1 - m_x0)
-            raw_boxes.append((m_idx, bx0, bx1, cell_w, yc, w_tok))
+            xs = [(float(pt[0]) - pad) / scale + cx0 for pt in box]
+            ys = [(float(pt[1]) - pad) / scale for pt in box]
+            abs_x0 = max(float(cx0), min(xs))
+            abs_x1 = min(float(cx1), max(xs))
+            yc = sum(ys) / len(ys)
+
+            # Si la caja cruza una barra de compás, repartir cada palabra/sílaba según su X proporcional
+            raw_text = str(text).strip()
+            box_span = max(1.0, abs_x1 - abs_x0)
+            total_len = max(1, len(raw_text))
+            for m_word in re.finditer(r"\S+", raw_text):
+                w_tok = m_word.group(0)
+                if _is_non_lyric(w_tok):
+                    continue
+                wx0 = abs_x0 + (m_word.start() / total_len) * box_span
+                wx1 = abs_x0 + (m_word.end() / total_len) * box_span
+                x_mid = (wx0 + wx1) / 2.0
+                m_idx = n_measures - 1
+                for idx in range(n_measures):
+                    if x_mid < bounds[idx + 1]:
+                        m_idx = idx
+                        break
+                m_x0 = float(bounds[m_idx])
+                m_x1 = float(bounds[m_idx + 1])
+                cell_w = max(1.0, m_x1 - m_x0)
+                bx0 = max(0.0, wx0 - m_x0)
+                bx1 = min(cell_w, wx1 - m_x0)
+                raw_boxes.append((m_idx, bx0, bx1, cell_w, yc, w_tok))
 
     if not raw_boxes:
         return {}
