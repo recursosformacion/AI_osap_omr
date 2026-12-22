@@ -19,6 +19,7 @@ from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_
 from osap_omr.metadata_ocr import ScoreMetadata
 from osap_omr.music_rules import VOCAL_RANGES_MIDI
 from osap_omr.postprocess import AuditReport, audit_musicxml
+from osap_omr.repeat_repair import repair_repeated_passages_from_pdf
 from osap_omr.visual_verify import repair_suspicious_measures_via_optical_diff, run_visual_verification
 
 
@@ -278,7 +279,8 @@ def run_deep_study_on_job(
     apply_learned_corrections(assembled_xml)
     if asm.measure_refs:
         opt_rep = repair_suspicious_measures_via_optical_diff(assembled_xml, asm.measure_refs, max_repairs=32)
-        octave_fixes += opt_rep.repaired
+        rep_rep = repair_repeated_passages_from_pdf(assembled_xml, asm.measure_refs, max_repairs=24)
+        octave_fixes += opt_rep.repaired + rep_rep.repaired
     new_report = audit_musicxml(assembled_xml)
 
     # No aceptar un re-ensamblado que empeore la exactitud rítmica previa sin aportar mejoras de octava

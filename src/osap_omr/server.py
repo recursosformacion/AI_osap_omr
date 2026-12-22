@@ -43,6 +43,11 @@ from osap_omr.measure_editor import read_measure_events, update_measure_events
 from osap_omr.metadata_ocr import ScoreMetadata, extract_score_metadata
 from osap_omr.postprocess import audit_musicxml
 from osap_omr.preprocess import prepare_pdf_pages
+from osap_omr.repeat_repair import (
+    apply_propagated_correction,
+    find_propagatable_measures,
+    repair_repeated_passages_from_pdf,
+)
 from osap_omr.score_review import review_musicxml
 from osap_omr.score_viewer import build_synced_score_svg
 from osap_omr.unroll_repeats import unroll_musicxml
@@ -491,11 +496,16 @@ class OmrJobManager:
         apply_learned_corrections(assembled_xml)
 
         opt_repair_dict: dict[str, Any] | None = None
+        repeat_repair_dict: dict[str, Any] | None = None
         if state.visual_verify and asm.measure_refs:
             opt_rep = repair_suspicious_measures_via_optical_diff(
                 assembled_xml, asm.measure_refs, max_repairs=16
             )
             opt_repair_dict = opt_rep.to_dict()
+            rep_rep = repair_repeated_passages_from_pdf(
+                assembled_xml, asm.measure_refs, max_repairs=20
+            )
+            repeat_repair_dict = rep_rep.to_dict()
 
         report = audit_musicxml(assembled_xml)
 
@@ -522,6 +532,7 @@ class OmrJobManager:
             "total_notes": report.total_notes,
             "issues_count": len(report.issues),
             "optical_auto_repairs": opt_repair_dict,
+            "repeat_repairs": repeat_repair_dict,
             "visual_verification": vis_dict,
             "deep_study": deep_plan.to_dict(),
         }
@@ -707,12 +718,24 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         job_dir = manager.work_root / job_id
         stem = Path(state.filename).stem
         dst_xml = job_dir / f"{stem}_edited.musicxml"
+        src_xml_before = Path(state.musicxml_path)
+        before_events: list[dict[str, Any]] = []
         try:
-            res = update_measure_events(Path(state.musicxml_path), dst_xml, part_index, measure_number, events)
+            before_data = read_measure_events(src_xml_before, part_index, measure_number)
+            before_events = list(before_data.get("events") or [])
+        except Exception:  # noqa: BLE001
+            before_events = []
+
+        try:
+            res = update_measure_events(src_xml_before, dst_xml, part_index, measure_number, events)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"No se pudo actualizar el compás: {exc}") from exc
+
+        propagatable = find_propagatable_measures(dst_xml, part_index, measure_number, before_events)
+        if isinstance(res, dict):
+            res["propagatable_measures"] = propagatable
 
         with manager._lock:
             (job_dir / f"{stem}_rendered.pdf").unlink(missing_ok=True)
@@ -722,6 +745,35 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             state.musicxml_path = str(dst_xml)
             state.edited = True
         return res
+
+    @app.post("/v1/jobs/{job_id}/measure/propagate")
+    def propagate_measure_fix(
+        job_id: str,
+        payload: Annotated[dict[str, Any], Body(...)],
+    ) -> dict[str, Any]:
+        state = manager.get(job_id)
+        if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
+            raise HTTPException(status_code=404, detail="MusicXML no disponible")
+        try:
+            part_index = int(payload["part_index"])
+            measure_number = int(payload["measure_number"])
+            raw_targets = payload.get("targets") or []
+            targets = [(int(t["part_index"]), int(t["measure"])) for t in raw_targets]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Parámetros inválidos: {exc}") from exc
+
+        xml_path = Path(state.musicxml_path)
+        applied = apply_propagated_correction(xml_path, part_index, measure_number, targets)
+        if applied > 0:
+            job_dir = manager.work_root / job_id
+            stem = Path(state.filename).stem
+            with manager._lock:
+                (job_dir / f"{stem}_rendered.pdf").unlink(missing_ok=True)
+                (job_dir / f"{stem}_unrolled.musicxml").unlink(missing_ok=True)
+                (job_dir / f"{stem}_unrolled.pdf").unlink(missing_ok=True)
+                shutil.rmtree(job_dir / "audio", ignore_errors=True)
+                state.edited = True
+        return {"applied": applied}
 
     @app.get("/v1/jobs/{job_id}/unrolled-musicxml")
     def get_unrolled_musicxml(job_id: str) -> FileResponse:
