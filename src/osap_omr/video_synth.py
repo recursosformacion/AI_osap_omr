@@ -50,9 +50,19 @@ def _svg_to_png_bytes(svg_str: str, width: int) -> bytes:
         if Path(candidate).is_dir():
             font_dirs.append(candidate)
 
+    is_linux_liberation = Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf").is_file() or Path(
+        "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf"
+    ).is_file()
     is_linux_dejavu = Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf").is_file()
-    serif = "DejaVu Serif" if is_linux_dejavu else "Times New Roman"
-    sans = "DejaVu Sans" if is_linux_dejavu else "Arial"
+    if is_linux_liberation:
+        serif = "Liberation Serif"
+        sans = "Liberation Sans"
+    elif is_linux_dejavu:
+        serif = "DejaVu Serif"
+        sans = "DejaVu Sans"
+    else:
+        serif = "Times New Roman"
+        sans = "Arial"
 
     patched_svg = _TIMES_FONT_RE.sub(f'font-family="{serif}, serif"', svg_str)
     return resvg_py.svg_to_bytes(
@@ -126,8 +136,11 @@ def _render_landscape_pages_and_boxes(
             "adjustPageWidth": True,
             "adjustPageHeight": True,
             "scale": 44,
-            "pageMarginTop": 24,
-            "pageMarginBottom": 24,
+            "lyricSize": 3.6,
+            "spacingLinear": 0.38,
+            "spacingNonLinear": 0.65,
+            "pageMarginTop": 34,
+            "pageMarginBottom": 28,
             "pageMarginLeft": 35,
             "pageMarginRight": 35,
             "svgViewBox": True,

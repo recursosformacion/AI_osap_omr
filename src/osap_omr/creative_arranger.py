@@ -763,13 +763,9 @@ def _evaluate_ergonomics(
     penalty = (100.0 - comfort_pct) * 0.7 + awkward_leaps * 2.5 + voice_crossings * 3.0
     ergo_score = max(40, min(100, round(100.0 - penalty)))
 
-    # Marcar discretamente en la primera parte los compases revisables (máximo 8 para no saturar)
+    # Los compases revisables se devuelven en el informe de ergonomía y en LEEME_ARREGLOS.txt
+    # sin ensuciar la partitura ni chocar con las letras.
     sorted_rev = sorted(review_measures)[:8]
-    if parts and sorted_rev:
-        top_measures = per_part_measures[0]
-        for rev_m in sorted_rev:
-            if 1 <= rev_m <= len(top_measures):
-                top_measures[rev_m - 1].insert(0.0, expressions.TextExpression("[Rev]"))
 
     return {
         "ergonomics_score": ergo_score,
@@ -1029,7 +1025,7 @@ def _generate_single_variant(
                 meas.insert(0.0, deepcopy(score_key))
                 meas.insert(0.0, deepcopy(base_ts))
             if s_idx == 0 and m_num in section_starts:
-                meas.insert(0.0, expressions.RehearsalMark(f"{sec['name']} · {texture_tag}"))
+                meas.insert(0.0, expressions.RehearsalMark(str(sec["name"])))
 
             out_parts[spec.id].append(meas)
             prev_midis[spec.id] = chord_voicing[spec.id]
