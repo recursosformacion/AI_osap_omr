@@ -36,6 +36,33 @@ VIDEO_FPS = 20
 PLAYHEAD_X = 280
 
 _PATH_LINE_RE = re.compile(r"M\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+L\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)")
+_TIMES_FONT_RE = re.compile(r'font-family="Times(?: New Roman)?(?:,\s*serif)?"', re.IGNORECASE)
+
+
+def _svg_to_png_bytes(svg_str: str, width: int) -> bytes:
+    """Rasteriza SVG de Verovio asegurando fuentes serif/sans reales para letra y etiquetas.
+
+    En Linux sin fuentes propietarias `Times`, `resvg_py` omite silenciosamente los `<text>`
+    si no se remapea a una fuente instalada (`DejaVu Serif`) ni se indican `font_dirs`.
+    """
+    font_dirs: list[str] = []
+    for candidate in ("/usr/share/fonts", "/usr/local/share/fonts", "C:/Windows/Fonts"):
+        if Path(candidate).is_dir():
+            font_dirs.append(candidate)
+
+    is_linux_dejavu = Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf").is_file()
+    serif = "DejaVu Serif" if is_linux_dejavu else "Times New Roman"
+    sans = "DejaVu Sans" if is_linux_dejavu else "Arial"
+
+    patched_svg = _TIMES_FONT_RE.sub(f'font-family="{serif}, serif"', svg_str)
+    return resvg_py.svg_to_bytes(
+        svg_string=patched_svg,
+        width=width,
+        font_dirs=font_dirs or None,
+        font_family=serif,
+        serif_family=serif,
+        sans_serif_family=sans,
+    )
 
 
 @dataclass
@@ -104,6 +131,7 @@ def _render_landscape_pages_and_boxes(
             "pageMarginLeft": 35,
             "pageMarginRight": 35,
             "svgViewBox": True,
+            "mnumInterval": 1,
             "footer": "none",
             "header": "none",
         }
@@ -126,7 +154,7 @@ def _render_landscape_pages_and_boxes(
     target_w = max(VIDEO_W, round(target_h * (r_vb_w / max(1.0, r_vb_h))))
 
     if target_w <= 24000:
-        png_bytes = resvg_py.svg_to_bytes(svg_string=ribbon_svg, width=target_w)
+        png_bytes = _svg_to_png_bytes(ribbon_svg, width=target_w)
         rgba = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
         if rgba.height > BODY_H - 12:
             sc = (BODY_H - 12) / rgba.height
@@ -204,6 +232,7 @@ def _render_landscape_pages_and_boxes(
             "pageMarginRight": 45,
             "adjustPageHeight": False,
             "svgViewBox": True,
+            "mnumInterval": 1,
             "footer": "none",
             "header": "none",
         }
@@ -218,7 +247,7 @@ def _render_landscape_pages_and_boxes(
 
     for p_idx in range(n_pages):
         svg_str = tk.renderToSVG(p_idx + 1)
-        png_bytes = resvg_py.svg_to_bytes(svg_string=svg_str, width=VIDEO_W)
+        png_bytes = _svg_to_png_bytes(svg_str, width=VIDEO_W)
         rgba = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
         # Ajustar al área útil (VIDEO_W × BODY_H) manteniendo relación de aspecto
         scale = min(VIDEO_W / max(1, rgba.width), BODY_H / max(1, rgba.height))

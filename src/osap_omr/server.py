@@ -1015,7 +1015,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
                 unroll_musicxml(src_xml, unrolled_xml)
             src_xml = unrolled_xml
-        tag = f"v2_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
+        tag = f"v3_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
         target = job_dir / "video" / f"{stem}_{tag}.mp4"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
@@ -1049,7 +1049,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
                 unroll_musicxml(src_xml, unrolled_xml)
             src_xml = unrolled_xml
-        tag = f"v2_pack_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_t{1 if include_tutti else 0}"
+        tag = f"v3_pack_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_t{1 if include_tutti else 0}"
         target = job_dir / "video" / f"{stem}_{tag}.zip"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
