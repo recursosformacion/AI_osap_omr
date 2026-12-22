@@ -20,22 +20,31 @@ class PreparedPage:
     height: int
 
 
+_ALL_TOKENS = frozenset({"all", "todas", "todo", "*"})
+_END_TOKENS = frozenset({"", "fin", "final", "find", "end", "last", "ultima", "última", "n"})
+_START_TOKENS = frozenset({"", "inicio", "start", "first", "primera"})
+
+
 def parse_page_spec(spec: str | None, total_pages: int) -> list[int]:
-    """Convierte '1-3,5' en lista ordenada de páginas 1-based válidas."""
-    if not spec or spec.strip().lower() == "all":
+    """Convierte 'all', '1-3,5', '3-fin', '3-end', '3-' o '-4' en lista ordenada de páginas 1-based."""
+    if total_pages <= 0:
+        return []
+    raw = (spec or "").strip().lower()
+    if not raw or raw in _ALL_TOKENS:
         return list(range(1, total_pages + 1))
     result: set[int] = set()
-    for part in spec.split(","):
+    for part in raw.split(","):
         chunk = part.strip()
         if not chunk:
             continue
         if "-" in chunk:
-            a_str, b_str = chunk.split("-", 1)
-            start = max(1, int(a_str.strip()))
-            end = min(total_pages, int(b_str.strip()))
-            result.update(range(start, end + 1))
+            a_str, b_str = (s.strip() for s in chunk.split("-", 1))
+            start = 1 if a_str in _START_TOKENS else max(1, int(a_str))
+            end = total_pages if b_str in _END_TOKENS else min(total_pages, int(b_str))
+            if start <= end:
+                result.update(range(start, end + 1))
         else:
-            p = int(chunk)
+            p = total_pages if chunk in _END_TOKENS else int(chunk)
             if 1 <= p <= total_pages:
                 result.add(p)
     return sorted(result)
