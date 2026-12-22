@@ -59,6 +59,7 @@ class JobState:
     bars_per_system: int = 0
     extract_lyrics: bool = True
     visual_verify: bool = True
+    force_reconvert: bool = False
     cancel_requested: bool = False
     pages_total: int = 0
     pages_done: int = 0
@@ -88,7 +89,7 @@ class JobState:
         }
 
 
-_CACHE_VERSION = "v3"
+_CACHE_VERSION = "v4"
 
 
 def _compute_cache_key(
@@ -127,6 +128,7 @@ class OmrJobManager:
         bars_per_system: int = 0,
         extract_lyrics: bool = True,
         visual_verify: bool = True,
+        force_reconvert: bool = False,
     ) -> JobState:
         job_id = uuid.uuid4().hex[:16]
         job_dir = self.work_root / job_id
@@ -143,6 +145,7 @@ class OmrJobManager:
             bars_per_system=bars_per_system,
             extract_lyrics=extract_lyrics,
             visual_verify=visual_verify,
+            force_reconvert=force_reconvert,
         )
         with self._lock:
             self._jobs[job_id] = state
@@ -376,7 +379,7 @@ class OmrJobManager:
         cached_xml = cache_dir / "assembled.musicxml"
         cached_report = cache_dir / "audit_report.json"
         cached_diff = cache_dir / "visual_diff.html"
-        if cached_xml.is_file() and cached_report.is_file():
+        if not state.force_reconvert and cached_xml.is_file() and cached_report.is_file():
             assembled_xml = job_dir / f"{pdf_path.stem}_assembled.musicxml"
             shutil.copy2(cached_xml, assembled_xml)
             report_path = job_dir / "audit_report.json"
@@ -552,6 +555,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         bars_per_system: Annotated[int, Form()] = 0,
         extract_lyrics: Annotated[bool, Form()] = True,
         visual_verify: Annotated[bool, Form()] = True,
+        force_reconvert: Annotated[bool, Form()] = False,
     ) -> dict[str, Any]:
         data = await file.read()
         if not data:
@@ -564,6 +568,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             bars_per_system=bars_per_system,
             extract_lyrics=extract_lyrics,
             visual_verify=visual_verify,
+            force_reconvert=force_reconvert,
         )
         return state.to_public_dict()
 
@@ -792,7 +797,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             if engine.strip().lower() == "formant"
             else ("fluidsynth" if is_fluidsynth_available() else "formant")
         )
-        tag = f"{eff_eng}_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
+        tag = f"v2_{eff_eng}_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
         target = job_dir / "audio" / f"{stem}_{tag}.{fmt}"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
@@ -818,6 +823,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         job_id: str,
         unrolled: Annotated[bool, Query()] = False,
         bpm: Annotated[float | None, Query(ge=30.0, le=220.0)] = None,
+        layout: Annotated[str, Query()] = "ribbon",
     ) -> dict[str, Any]:
         state = manager.get(job_id)
         if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
@@ -831,7 +837,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
                 unroll_musicxml(src_xml, unrolled_xml)
             src_xml = unrolled_xml
         try:
-            return build_synced_score_svg(src_xml, bpm_override=bpm)
+            return build_synced_score_svg(src_xml, bpm_override=bpm, layout=layout)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"No se pudo renderizar la partitura SVG: {exc}") from exc
 
@@ -867,7 +873,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
                 unroll_musicxml(src_xml, unrolled_xml)
             src_xml = unrolled_xml
-        tag = f"{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
+        tag = f"v2_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
         target = job_dir / "video" / f"{stem}_{tag}.mp4"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
@@ -901,7 +907,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
                 unroll_musicxml(src_xml, unrolled_xml)
             src_xml = unrolled_xml
-        tag = f"pack_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_t{1 if include_tutti else 0}"
+        tag = f"v2_pack_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_t{1 if include_tutti else 0}"
         target = job_dir / "video" / f"{stem}_{tag}.zip"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:

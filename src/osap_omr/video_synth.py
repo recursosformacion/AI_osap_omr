@@ -26,13 +26,14 @@ import verovio
 from music21 import converter, tempo
 from PIL import Image, ImageDraw, ImageFont
 
-from .vocal_synth import list_synth_parts, synthesize_score_audio
+from .vocal_synth import build_canonical_measure_grid, list_synth_parts, synthesize_score_audio
 
 VIDEO_W = 1280
 VIDEO_H = 720
 HEADER_H = 54
 BODY_H = VIDEO_H - HEADER_H
-VIDEO_FPS = 12
+VIDEO_FPS = 20
+PLAYHEAD_X = 280
 
 _PATH_LINE_RE = re.compile(r"M\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+L\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)")
 
@@ -72,28 +73,21 @@ def _detect_bpm(xml_path: Path, bpm_override: float | None) -> float:
 
 
 def _extract_measure_timings(xml_path: Path, bpm: float) -> list[tuple[int, float, float]]:
-    """Devuelve `[(measure_number, start_s, end_s), ...]` usando la misma base rítmica que FluidSynth."""
+    """Devuelve `[(measure_number, start_s, end_s), ...]` usando la rejilla canónica compartida con FluidSynth."""
     score = converter.parse(str(xml_path), forceSource=True)
-    parts = list(score.parts)
-    if not parts:
-        return []
-    sec_per_ql = 60.0 / bpm
-    out: list[tuple[int, float, float]] = []
-    for idx, m in enumerate(parts[0].getElementsByClass("Measure")):
-        start_ql = float(m.offset)
-        dur_ql = float(m.duration.quarterLength)
-        if dur_ql <= 0:
-            dur_ql = float(m.barDuration.quarterLength) if getattr(m, "barDuration", None) else 4.0
-        m_num = int(m.number) if isinstance(m.number, int) else idx + 1
-        out.append((m_num, start_ql * sec_per_ql, (start_ql + dur_ql) * sec_per_ql))
-    return out
+    grid = build_canonical_measure_grid(score, bpm)
+    return [(int(g["number"]), float(g["start_s"]), float(g["end_s"])) for g in grid]
 
 
 def _render_landscape_pages_and_boxes(
     xml_path: Path,
     timings: list[tuple[int, float, float]],
 ) -> tuple[list[Image.Image], list[_MeasureBox], list[_StaffBox]]:
-    """Renderiza cada página de Verovio en 16:9 a `VIDEO_W × BODY_H` y extrae cajas de compases y pentagramas."""
+    """Renderiza la partitura en tira continua horizontal (desplazamiento derecha->izquierda).
+
+    Si la partitura es extremadamente larga (>24 000 px de ancho), hace fallback automático a
+    páginas 16:9 para mantener el consumo de memoria acotado.
+    """
     verovio.enableLog(verovio.LOG_OFF)
     data_dir = Path(verovio.__file__).resolve().parent / "data"
     tk = verovio.toolkit(False)
@@ -101,6 +95,106 @@ def _render_landscape_pages_and_boxes(
         tk.setResourcePath(str(data_dir))
     tk.setOptions(
         {
+            "breaks": "none",
+            "adjustPageWidth": True,
+            "adjustPageHeight": True,
+            "scale": 44,
+            "pageMarginTop": 24,
+            "pageMarginBottom": 24,
+            "pageMarginLeft": 35,
+            "pageMarginRight": 35,
+            "svgViewBox": True,
+            "footer": "none",
+            "header": "none",
+        }
+    )
+    tk.loadData(xml_path.read_text(encoding="utf-8", errors="ignore"))
+    ribbon_svg = tk.renderToSVG(1)
+    r_root = ET.fromstring(ribbon_svg)
+    r_inner_vb = None
+    for el in r_root.iter():
+        if el is not r_root and el.tag.split("}")[-1] == "svg" and "viewBox" in el.attrib:
+            r_inner_vb = el.attrib["viewBox"]
+            break
+    r_vb_str = r_inner_vb or r_root.attrib.get("viewBox", "0 0 22000 4000")
+    r_vb = [float(v) for v in r_vb_str.split()]
+    r_vb_w = r_vb[2] if len(r_vb) >= 4 and r_vb[2] > 0 else 22000.0
+    r_vb_h = r_vb[3] if len(r_vb) >= 4 and r_vb[3] > 0 else 4000.0
+
+    # Escalar para que la altura útil quepa holgada dentro de BODY_H
+    target_h = min(BODY_H - 24, max(260, round(BODY_H * 0.88)))
+    target_w = max(VIDEO_W, round(target_h * (r_vb_w / max(1.0, r_vb_h))))
+
+    if target_w <= 24000:
+        png_bytes = resvg_py.svg_to_bytes(svg_string=ribbon_svg, width=target_w)
+        rgba = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+        if rgba.height > BODY_H - 12:
+            sc = (BODY_H - 12) / rgba.height
+            rgba = rgba.resize((max(1, round(rgba.width * sc)), max(1, round(rgba.height * sc))), Image.Resampling.LANCZOS)
+        off_y = max(0, (BODY_H - rgba.height) // 2)
+        canvas = Image.new("RGBA", (rgba.width + VIDEO_W * 2, BODY_H), (255, 255, 255, 255))
+        pad_left = PLAYHEAD_X
+        canvas.alpha_composite(rgba, (pad_left, off_y))
+
+        sx = rgba.width / r_vb_w
+        sy = rgba.height / r_vb_h
+        m_boxes: list[_MeasureBox] = []
+        s_boxes: list[_StaffBox] = []
+        m_cursor = 0
+        for el in r_root.iter():
+            if el.attrib.get("class") != "measure":
+                continue
+            staves = [c for c in el if c.attrib.get("class") == "staff"]
+            m_xs: list[float] = []
+            m_ys: list[float] = []
+            for s_idx, st_el in enumerate(staves, start=1):
+                s_xs: list[float] = []
+                s_ys: list[float] = []
+                for p_el in st_el.iter():
+                    if p_el.tag.split("}")[-1] != "path":
+                        continue
+                    match = _PATH_LINE_RE.match(p_el.attrib.get("d", ""))
+                    if match:
+                        x1_v, y1_v, x2_v, y2_v = (float(match.group(k)) for k in (1, 2, 3, 4))
+                        if abs(y1_v - y2_v) < 5.0 and abs(x2_v - x1_v) > 80.0:
+                            s_xs.extend([x1_v, x2_v])
+                            s_ys.extend([y1_v, y2_v])
+                if s_xs and s_ys:
+                    m_xs.extend(s_xs)
+                    m_ys.extend(s_ys)
+                    s_boxes.append(
+                        _StaffBox(
+                            page_idx=0,
+                            staff_idx=s_idx,
+                            x0=pad_left + round(min(s_xs) * sx),
+                            y0=off_y + round(min(s_ys) * sy) - 6,
+                            x1=pad_left + round(max(s_xs) * sx),
+                            y1=off_y + round(max(s_ys) * sy) + 6,
+                        )
+                    )
+            if m_xs and m_ys and m_cursor < len(timings):
+                m_num, st_s, en_s = timings[m_cursor]
+                m_boxes.append(
+                    _MeasureBox(
+                        page_idx=0,
+                        measure_idx=m_cursor,
+                        measure_number=m_num,
+                        start_s=st_s,
+                        end_s=en_s,
+                        x0=pad_left + round(min(m_xs) * sx),
+                        y0=off_y + round(min(m_ys) * sy) - 10,
+                        x1=pad_left + round(max(m_xs) * sx),
+                        y1=off_y + round(max(m_ys) * sy) + 10,
+                    )
+                )
+                m_cursor += 1
+        if m_boxes:
+            return [canvas.convert("RGB")], m_boxes, s_boxes
+
+    # Fallback a páginas 16:9 si la partitura es demasiado larga para una sola tira
+    tk.setOptions(
+        {
+            "breaks": "auto",
             "pageWidth": 2200,
             "pageHeight": 1140,
             "scale": 44,
@@ -306,6 +400,9 @@ def _encode_video_from_layout(
         m_idx = 0
         n_measures = len(measure_boxes)
 
+        is_ribbon = len(highlighted_pages) == 1 and highlighted_pages[0].width > VIDEO_W
+        ribbon_img = highlighted_pages[0] if is_ribbon else None
+
         try:
             for f_i in range(n_frames):
                 t = f_i / VIDEO_FPS
@@ -313,11 +410,24 @@ def _encode_video_from_layout(
                     m_idx += 1
 
                 cur_box = measure_boxes[m_idx] if n_measures > 0 else None
-                p_idx = cur_box.page_idx if cur_box is not None else 0
-                page_img = highlighted_pages[min(p_idx, len(highlighted_pages) - 1)]
 
                 frame = Image.new("RGB", (VIDEO_W, VIDEO_H), (255, 255, 255))
-                frame.paste(page_img, (0, HEADER_H))
+                if is_ribbon and ribbon_img is not None:
+                    # Desplazamiento continuo suave de derecha a izquierda con cursor fijo en PLAYHEAD_X
+                    if cur_box is not None:
+                        dur = max(0.05, cur_box.end_s - cur_box.start_s)
+                        frac = min(1.0, max(0.0, (t - cur_box.start_s) / dur))
+                        world_x = cur_box.x0 + (cur_box.x1 - cur_box.x0) * frac
+                    else:
+                        world_x = float(PLAYHEAD_X)
+                    cam_x = max(0, min(ribbon_img.width - VIDEO_W, round(world_x - PLAYHEAD_X)))
+                    viewport = ribbon_img.crop((cam_x, 0, cam_x + VIDEO_W, BODY_H))
+                    frame.paste(viewport, (0, HEADER_H))
+                else:
+                    p_idx = cur_box.page_idx if cur_box is not None else 0
+                    page_img = highlighted_pages[min(p_idx, len(highlighted_pages) - 1)]
+                    frame.paste(page_img, (0, HEADER_H))
+
                 draw = ImageDraw.Draw(frame)
 
                 # Cabecera limpia
@@ -332,11 +442,14 @@ def _encode_video_from_layout(
                 tw = bbox[2] - bbox[0]
                 draw.text((max(22, VIDEO_W - tw - 22), 18), right_txt, fill=(216, 235, 228), font=font_sub)
 
-                # Cursor deslizante sobre el compás activo
+                # Cursor vertical sincronizado
                 if cur_box is not None and t <= cur_box.end_s + 0.5:
-                    dur = max(0.05, cur_box.end_s - cur_box.start_s)
-                    frac = min(1.0, max(0.0, (t - cur_box.start_s) / dur))
-                    cx = round(cur_box.x0 + (cur_box.x1 - cur_box.x0) * frac)
+                    if is_ribbon:
+                        cx = PLAYHEAD_X
+                    else:
+                        dur = max(0.05, cur_box.end_s - cur_box.start_s)
+                        frac = min(1.0, max(0.0, (t - cur_box.start_s) / dur))
+                        cx = round(cur_box.x0 + (cur_box.x1 - cur_box.x0) * frac)
                     cy0 = HEADER_H + max(0, cur_box.y0)
                     cy1 = HEADER_H + min(BODY_H - 1, cur_box.y1)
                     draw.rectangle([cx - 2, cy0, cx + 2, cy1], fill=(126, 34, 206))

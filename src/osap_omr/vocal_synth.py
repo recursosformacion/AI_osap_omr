@@ -260,6 +260,173 @@ def _detect_bpm(score: stream.Score) -> float:
     return 88.0
 
 
+def build_canonical_measure_grid(score: stream.Score, bpm: float) -> list[dict[str, float | int]]:
+    """Construye una rejilla temporal canónica compás a compás compartida por TODAS las voces.
+
+    Garantiza que:
+    1. Todas las voces (Soprano, Contralto, Tenor, Bajo, Piano…) entran en cada compás en el
+       mismo instante exacto aunque algún compás OMR tenga un pulso de más o de menos.
+    2. El audio (FluidSynth / formantes), el visor web sincronizado y el vídeo MP4 comparten
+       exactamente los mismos `start_s` / `end_s` (desfase 0,000 s de principio a fin).
+    """
+    parts = list(score.parts)
+    if not parts:
+        return []
+
+    part_measures = [list(p.getElementsByClass("Measure")) for p in parts]
+    max_measures = max((len(ms) for ms in part_measures), default=0)
+    if max_measures == 0:
+        return []
+
+    sec_per_ql = 60.0 / bpm
+    grid: list[dict[str, float | int]] = []
+    cur_ql = 0.0
+    last_bar_ql = 4.0
+
+    for m_idx in range(max_measures):
+        bar_candidates: list[float] = []
+        actual_candidates: list[float] = []
+        m_number = m_idx + 1
+
+        for p_ms in part_measures:
+            if m_idx >= len(p_ms):
+                continue
+            m = p_ms[m_idx]
+            if isinstance(m.number, int) and m_number == m_idx + 1:
+                m_number = int(m.number)
+            bd = getattr(m, "barDuration", None)
+            if bd is not None and float(bd.quarterLength) > 0:
+                bar_candidates.append(float(bd.quarterLength))
+            act = float(m.duration.quarterLength)
+            if act > 0:
+                actual_candidates.append(act)
+
+        if bar_candidates:
+            bar_candidates.sort()
+            nom_ql = bar_candidates[len(bar_candidates) // 2]
+            last_bar_ql = nom_ql
+        else:
+            nom_ql = last_bar_ql
+
+        # Respetar anacrusa real en el primer compás (si todas/mayoría de voces son más cortas)
+        if m_idx == 0 and actual_candidates:
+            actual_candidates.sort()
+            med_act = actual_candidates[len(actual_candidates) // 2]
+            bar_ql = med_act if 0.25 <= med_act < nom_ql - 0.01 else nom_ql
+        else:
+            bar_ql = nom_ql
+
+        start_ql = cur_ql
+        end_ql = cur_ql + bar_ql
+        grid.append(
+            {
+                "index": m_idx,
+                "number": m_number,
+                "start_ql": start_ql,
+                "end_ql": end_ql,
+                "bar_ql": bar_ql,
+                "start_s": round(start_ql * sec_per_ql, 3),
+                "end_s": round(end_ql * sec_per_ql, 3),
+            }
+        )
+        cur_ql = end_ql
+
+    return grid
+
+
+def _extract_aligned_part_events(
+    part: stream.Part,
+    grid: list[dict[str, float | int]],
+) -> list[tuple[float, float, list[int], str]]:
+    """Extrae `(start_ql, dur_ql, midi_pitches, syllable)` alineados a la rejilla canónica.
+
+    Cada compás arranca exactamente en `grid[m_idx]['start_ql']`, evitando que un error rítmico
+    local de OMR desfase una voz respecto al resto del coro o a la partitura. Fusiona ligaduras
+    (ties) de la misma altura incluso a través de barras de compás.
+    """
+    measures = list(part.getElementsByClass("Measure"))
+    if not measures or not grid:
+        # Fallback para streams sin compases explícitos
+        out_fb: list[tuple[float, float, list[int], str]] = []
+        for el in part.flatten().notes:
+            dur = float(el.duration.quarterLength)
+            if dur <= 0:
+                continue
+            syl = str(el.lyrics[0].text or "") if getattr(el, "lyrics", None) else ""
+            if isinstance(el, note.Note):
+                out_fb.append((float(el.offset), dur, [int(round(el.pitch.midi))], syl))
+            elif isinstance(el, chord.Chord):
+                out_fb.append((float(el.offset), dur, [int(round(p.midi)) for p in el.pitches], syl))
+        return out_fb
+
+    events: list[tuple[float, float, list[int], str]] = []
+    # Seguimiento de ligaduras activas: midi_pitch -> índice en `events`
+    active_ties: dict[int, int] = {}
+
+    for m_idx, m in enumerate(measures):
+        if m_idx >= len(grid):
+            break
+        m_start = float(grid[m_idx]["start_ql"])
+        m_bar = float(grid[m_idx]["bar_ql"])
+        m_end = m_start + m_bar
+
+        # Si el compás OMR excede su duración nominal, comprimir suavemente solo dentro de ese compás
+        act_dur = float(m.duration.quarterLength)
+        time_scale = (m_bar / act_dur) if (act_dur > m_bar + 0.05 and act_dur > 0) else 1.0
+
+        # Recorrer voces internas si existen, o notas directas del compás
+        voices = list(m.voices)
+        containers = voices if voices else [m]
+
+        for cont in containers:
+            for el in cont.notes:
+                local_off = float(el.offset) * time_scale
+                dur_ql = float(el.duration.quarterLength) * time_scale
+                if dur_ql <= 0.01:
+                    continue
+                abs_start = m_start + local_off
+                if abs_start >= m_end - 0.01:
+                    continue
+                dur_ql = min(dur_ql, max(0.05, m_end - abs_start))
+                syl = str(el.lyrics[0].text or "") if getattr(el, "lyrics", None) else ""
+
+                tie_type = el.tie.type if getattr(el, "tie", None) is not None else None
+
+                if isinstance(el, note.Note):
+                    mp = int(round(el.pitch.midi))
+                    if tie_type in ("stop", "continue") and mp in active_ties:
+                        prev_idx = active_ties[mp]
+                        p_st, p_dur, p_mps, p_syl = events[prev_idx]
+                        events[prev_idx] = (p_st, max(p_dur, (abs_start + dur_ql) - p_st), p_mps, p_syl)
+                        if tie_type == "stop":
+                            active_ties.pop(mp, None)
+                        continue
+                    idx_new = len(events)
+                    events.append((abs_start, dur_ql, [mp], syl))
+                    if tie_type in ("start", "continue"):
+                        active_ties[mp] = idx_new
+                    else:
+                        active_ties.pop(mp, None)
+                elif isinstance(el, chord.Chord):
+                    mps = [int(round(p.midi)) for p in el.pitches]
+                    if tie_type in ("stop", "continue") and mps and mps[0] in active_ties:
+                        prev_idx = active_ties[mps[0]]
+                        p_st, p_dur, p_mps, p_syl = events[prev_idx]
+                        events[prev_idx] = (p_st, max(p_dur, (abs_start + dur_ql) - p_st), p_mps, p_syl)
+                        if tie_type == "stop":
+                            for mp in mps:
+                                active_ties.pop(mp, None)
+                        continue
+                    idx_new = len(events)
+                    events.append((abs_start, dur_ql, mps, syl))
+                    if tie_type in ("start", "continue"):
+                        for mp in mps:
+                            active_ties[mp] = idx_new
+
+    events.sort(key=lambda item: item[0])
+    return events
+
+
 def find_fluidsynth_exe() -> Path | None:
     """Localiza `fluidsynth` en PATH o en `models/fluidsynth/` (portable Windows)."""
     env = os.getenv("OSAP_FLUIDSYNTH_EXE", "").strip()
@@ -324,7 +491,9 @@ def _synthesize_with_fluidsynth(
         raise RuntimeError("FluidSynth o SoundFont no disponibles")
 
     parts = list(score.parts)
+    grid = build_canonical_measure_grid(score, bpm)
     out_score = stream.Score()
+    out_score.insert(0.0, tempo.MetronomeMark(number=bpm))
 
     for p_idx, p in enumerate(parts, start=1):
         if mode == "solo" and part_index is not None and p_idx != part_index:
@@ -354,25 +523,15 @@ def _synthesize_with_fluidsynth(
             vel = 48 if is_bg else 74
         new_part.insert(0.0, inst)
 
-        try:
-            clean_p = p.stripTies(inPlace=False)
-        except (AttributeError, TypeError, ValueError):
-            clean_p = p
-
-        for el in clean_p.flatten().notes:
-            if el.tie is not None and el.tie.type in ("stop", "continue"):
-                continue
-            dur_ql = float(el.duration.quarterLength)
-            if dur_ql <= 0:
-                continue
-            if isinstance(el, note.Note):
-                nn = note.Note(el.pitch, quarterLength=dur_ql)
+        for start_ql, dur_ql, midi_pitches, _syl in _extract_aligned_part_events(p, grid):
+            if len(midi_pitches) == 1:
+                nn = note.Note(midi_pitches[0], quarterLength=dur_ql)
                 nn.volume.velocity = vel
-                new_part.insert(float(el.offset), nn)
-            elif isinstance(el, chord.Chord):
-                cc = chord.Chord(el.pitches, quarterLength=dur_ql)
+                new_part.insert(start_ql, nn)
+            elif len(midi_pitches) > 1:
+                cc = chord.Chord(midi_pitches, quarterLength=dur_ql)
                 cc.volume.velocity = vel
-                new_part.insert(float(el.offset), cc)
+                new_part.insert(start_ql, cc)
 
         out_score.insert(0.0, new_part)
 
@@ -488,7 +647,8 @@ def synthesize_score_audio(
 
     sr = SR
     sec_per_ql = 60.0 / bpm
-    total_ql = max(float(p.highestTime) for p in parts)
+    grid = build_canonical_measure_grid(score, bpm)
+    total_ql = float(grid[-1]["end_ql"]) if grid else max(float(p.highestTime) for p in parts)
     total_samples = max(sr, math.ceil((total_ql * sec_per_ql + 0.8) * sr))
 
     mix_l = np.zeros(total_samples, dtype=np.float32)
@@ -500,12 +660,8 @@ def synthesize_score_audio(
             continue
 
         pname = str(p.partName or f"Parte {p_idx}")
-        try:
-            clean_part = p.stripTies(inPlace=False)
-        except (AttributeError, TypeError, ValueError):
-            clean_part = p
-        flat_notes = list(clean_part.flatten().notes)
-        has_lyr = any(bool(getattr(el, "lyrics", None)) for el in flat_notes)
+        events = _extract_aligned_part_events(p, grid)
+        has_lyr = any(bool(ev[3]) for ev in events)
         profile, is_vocal = _voice_profile_for_part(pname, has_lyr)
 
         if eff_mode == "focus" and part_index is not None:
@@ -518,37 +674,30 @@ def synthesize_score_audio(
         gain_r = weight * math.sqrt(0.5 * (1.0 + pan))
 
         part_buf = np.zeros(total_samples, dtype=np.float32)
-        for el in flat_notes:
-            if el.tie is not None and el.tie.type in ("stop", "continue"):
-                continue
-            start_s = float(el.offset) * sec_per_ql
-            dur_ql = float(el.duration.quarterLength)
-            if dur_ql <= 0:
-                continue
+        for start_ql, dur_ql, midi_pitches, syl in events:
+            start_s = start_ql * sec_per_ql
             dur_s = max(0.06, dur_ql * sec_per_ql)
             i0 = round(start_s * sr)
             if i0 >= total_samples:
                 continue
 
-            syl = str(el.lyrics[0].text or "") if getattr(el, "lyrics", None) else ""
-            if isinstance(el, note.Note):
-                midi_val = float(el.pitch.midi)
+            if len(midi_pitches) == 1:
+                midi_val = float(midi_pitches[0])
                 seg = (
                     _synth_vocal_note(midi_val, dur_s, syl, profile, rng)
                     if is_vocal
                     else _synth_instrument_note(midi_val, dur_s, sr=sr)
                 )
-            elif isinstance(el, chord.Chord):
+            elif len(midi_pitches) > 1:
                 seg = np.zeros(max(64, round(dur_s * sr)), dtype=np.float32)
-                for n_obj in el.notes:
-                    m_v = float(n_obj.pitch.midi)
+                for m_v in midi_pitches:
                     sub = (
-                        _synth_vocal_note(m_v, dur_s, syl, profile, rng)
+                        _synth_vocal_note(float(m_v), dur_s, syl, profile, rng)
                         if is_vocal
-                        else _synth_instrument_note(m_v, dur_s, sr=sr)
+                        else _synth_instrument_note(float(m_v), dur_s, sr=sr)
                     )
                     seg[: len(sub)] += sub[: len(seg)]
-                seg /= max(1.0, math.sqrt(len(el.notes)))
+                seg /= max(1.0, math.sqrt(len(midi_pitches)))
             else:
                 continue
 
