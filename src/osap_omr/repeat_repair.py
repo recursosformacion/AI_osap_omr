@@ -267,7 +267,10 @@ def repair_repeated_passages_from_pdf(
                 )
 
     if repaired > 0:
-        score.write("musicxml", fp=str(xml_path))
+        try:
+            score.write("musicxml", fp=str(xml_path))
+        except Exception:  # noqa: BLE001
+            score.write("musicxml", fp=str(xml_path), makeNotation=False)
 
     mean_gain = round(sum(gains) / len(gains), 1) if gains else 0.0
     return RepeatRepairSummary(
@@ -364,5 +367,8 @@ def apply_propagated_correction(
                 applied += 1
 
     if applied > 0:
-        score.write("musicxml", fp=str(xml_path))
+        try:
+            score.write("musicxml", fp=str(xml_path))
+        except Exception:  # noqa: BLE001
+            score.write("musicxml", fp=str(xml_path), makeNotation=False)
     return applied

@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import resvg_py
 from music21 import clef, converter, key, meter, stream
-from music21.musicxml.m21ToXml import GeneralObjectExporter
+from music21.musicxml.m21ToXml import GeneralObjectExporter, ScoreExporter
 from PIL import Image, ImageFilter
 
 from osap_omr.assembler import MeasureVisualRef
@@ -322,7 +322,14 @@ def _render_single_measure_verovio(
     mini_part.append(m_copy)
     mini_score.append(mini_part)
 
-    xml_bytes = GeneralObjectExporter(mini_score).parse()
+    try:
+        xml_bytes = GeneralObjectExporter(mini_score).parse()
+    except Exception:  # noqa: BLE001
+        try:
+            xml_elem = ScoreExporter(mini_score, makeNotation=False).parse()
+            xml_bytes = GeneralObjectExporter().xmlToBytes(xml_elem)
+        except Exception:  # noqa: BLE001
+            return Image.new("RGB", (200, 80), (255, 255, 255))
     xml_str = xml_bytes.decode("utf-8", errors="replace")
 
     tk.loadData(xml_str)
@@ -917,7 +924,8 @@ def _generate_measure_hypotheses(m_obj: stream.Measure) -> list[tuple[str, strea
                 if hasattr(el, "beams") and el.beams is not None:
                     el.beams.beamsList = []
                 m_copy.insert(old_off * scale_factor, el)
-            cands.append((lbl_scale, m_copy))
+            if float(m_copy.highestTime) <= bar_ql + 0.05:
+                cands.append((lbl_scale, m_copy))
 
     return cands
 
@@ -1063,7 +1071,10 @@ def repair_suspicious_measures_via_optical_diff(
             )
 
     if repaired > 0:
-        score.write("musicxml", fp=str(xml_path))
+        try:
+            score.write("musicxml", fp=str(xml_path))
+        except Exception:  # noqa: BLE001
+            score.write("musicxml", fp=str(xml_path), makeNotation=False)
 
     mean_gain = round(sum(gains) / len(gains), 1) if gains else 0.0
     return OpticalRepairSummary(checked=checked, repaired=repaired, mean_gain_pct=mean_gain, details=details)

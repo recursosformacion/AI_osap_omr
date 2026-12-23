@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import queue
 import shutil
 import threading
@@ -27,6 +28,8 @@ import numpy as np
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 from osap_omr.assembler import StaffOmrResult, assemble_score
 from osap_omr.confidence_map import build_confidence_map
@@ -497,20 +500,32 @@ class OmrJobManager:
             pdf_path=pdf_path,
             pdf_dpi=300,
         )
-        repair_vocal_octave_outliers(assembled_xml)
-        apply_learned_corrections(assembled_xml)
+        try:
+            repair_vocal_octave_outliers(assembled_xml)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("repair_vocal_octave_outliers omitido por error: %s", exc)
+        try:
+            apply_learned_corrections(assembled_xml)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("apply_learned_corrections omitido por error: %s", exc)
 
         opt_repair_dict: dict[str, Any] | None = None
         repeat_repair_dict: dict[str, Any] | None = None
         if state.visual_verify and asm.measure_refs:
-            opt_rep = repair_suspicious_measures_via_optical_diff(
-                assembled_xml, asm.measure_refs, max_repairs=16
-            )
-            opt_repair_dict = opt_rep.to_dict()
-            rep_rep = repair_repeated_passages_from_pdf(
-                assembled_xml, asm.measure_refs, max_repairs=20
-            )
-            repeat_repair_dict = rep_rep.to_dict()
+            try:
+                opt_rep = repair_suspicious_measures_via_optical_diff(
+                    assembled_xml, asm.measure_refs, max_repairs=16
+                )
+                opt_repair_dict = opt_rep.to_dict()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("repair_suspicious_measures_via_optical_diff omitido por error: %s", exc)
+            try:
+                rep_rep = repair_repeated_passages_from_pdf(
+                    assembled_xml, asm.measure_refs, max_repairs=20
+                )
+                repeat_repair_dict = rep_rep.to_dict()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("repair_repeated_passages_from_pdf omitido por error: %s", exc)
 
         report = audit_musicxml(assembled_xml)
 
@@ -519,10 +534,14 @@ class OmrJobManager:
         if state.visual_verify and asm.measure_refs:
             diff_html = job_dir / "visual_diff.html"
             extra_warns = asm.musical_rules.homophonic_rest_warnings if asm.musical_rules else None
-            vis = run_visual_verification(
-                assembled_xml, asm.measure_refs, report, diff_html, extra_warnings=extra_warns
-            )
-            vis_dict = vis.to_dict()
+            try:
+                vis = run_visual_verification(
+                    assembled_xml, asm.measure_refs, report, diff_html, extra_warnings=extra_warns
+                )
+                vis_dict = vis.to_dict()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("run_visual_verification omitido por error: %s", exc)
+                diff_html = None
 
         deep_plan = assess_deep_study(report, vis_dict, total_staves=len(staff_results))
         summary = {

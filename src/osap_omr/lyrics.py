@@ -606,6 +606,65 @@ def _monotonic_align(token_xs: list[float], note_xs: list[float]) -> list[int]:
     return assignment
 
 
+_VOWEL_END_RE = re.compile(r"[aeiouàèéíòóúüïy]['’]?$", re.IGNORECASE)
+_VOWEL_START_RE = re.compile(r"^[h']?[aeiouàèéíòóúüïy]", re.IGNORECASE)
+
+
+def _combine_syllabic(first: str, second: str) -> str:
+    starts_word = first in ("single", "begin")
+    ends_word = second in ("single", "end")
+    if starts_word and ends_word:
+        return "single"
+    if starts_word and not ends_word:
+        return "begin"
+    if not starts_word and ends_word:
+        return "end"
+    return "middle"
+
+
+def _merge_synalepha_tokens(tokens: list[LyricToken], target_count: int) -> list[LyricToken]:
+    """Reduce `len(tokens)` hasta `target_count` fusionando sinalefas (vocal+vocal) y pares más próximos.
+
+    Evita truncar y perder sílabas al final del compás cuando dos sílabas comparten una misma nota
+    (ej. ``Vos-tre‿al-ta‿o-lo`` en 4 corcheas).
+    """
+    if target_count <= 0:
+        return []
+    merged = list(tokens)
+    while len(merged) > target_count and len(merged) >= 2:
+        best_idx = 0
+        best_cost = float("inf")
+        for i in range(len(merged) - 1):
+            a = merged[i]
+            b = merged[i + 1]
+            dx = max(0.0, b.x_rel - a.x_rel)
+            is_synalepha = bool(
+                _VOWEL_END_RE.search(a.text) and _VOWEL_START_RE.search(b.text)
+            )
+            # Priorizar fuertemente sinalefas vocal-vocal reales (y entre ellas, las más cercanas en X)
+            cost = dx + (0.0 if is_synalepha else 0.5)
+            # Evitar fusionar a través de puntuación fuerte (punto/coma) si hay otra alternativa
+            if a.text.endswith((".", ",", ";", ":", "!", "?")):
+                cost += 0.8
+            if cost < best_cost:
+                best_cost = cost
+                best_idx = i
+
+        a = merged[best_idx]
+        b = merged[best_idx + 1]
+        is_synalepha = bool(_VOWEL_END_RE.search(a.text) and _VOWEL_START_RE.search(b.text))
+        sep = "\u203f" if is_synalepha else " "
+        merged[best_idx : best_idx + 2] = [
+            LyricToken(
+                text=f"{a.text}{sep}{b.text}",
+                x_rel=(a.x_rel + b.x_rel) / 2.0,
+                syllabic=_combine_syllabic(a.syllabic, b.syllabic),
+                verse=a.verse,
+            )
+        ]
+    return merged
+
+
 def attach_lyrics_to_measures(
     measures: list[stream.Measure],
     tokens: list[LyricToken],
@@ -627,7 +686,11 @@ def attach_lyrics_to_measures(
     attached = 0
     for verse, v_tokens in sorted(by_verse.items()):
         v_tokens.sort(key=lambda t: t.x_rel)
-        effective = v_tokens[: len(singable)]
+        effective = (
+            _merge_synalepha_tokens(v_tokens, len(singable))
+            if len(v_tokens) > len(singable)
+            else v_tokens
+        )
         mapping = _monotonic_align([t.x_rel for t in effective], note_xs)
         for tok, note_idx in zip(effective, mapping, strict=False):
             target_note = singable[note_idx][1]
