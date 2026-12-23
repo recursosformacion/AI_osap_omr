@@ -653,7 +653,7 @@ def _merge_synalepha_tokens(tokens: list[LyricToken], target_count: int) -> list
         a = merged[best_idx]
         b = merged[best_idx + 1]
         is_synalepha = bool(_VOWEL_END_RE.search(a.text) and _VOWEL_START_RE.search(b.text))
-        sep = "\u203f" if is_synalepha else " "
+        sep = "_" if is_synalepha else " "
         merged[best_idx : best_idx + 2] = [
             LyricToken(
                 text=f"{a.text}{sep}{b.text}",
@@ -665,11 +665,153 @@ def _merge_synalepha_tokens(tokens: list[LyricToken], target_count: int) -> list
     return merged
 
 
+def _join_token_group(group: list[LyricToken]) -> LyricToken:
+    """Fusiona varias sílabas que caen bajo la misma cabeza de nota del PDF."""
+    if len(group) == 1:
+        return group[0]
+    acc = group[0]
+    for nxt in group[1:]:
+        is_synalepha = bool(_VOWEL_END_RE.search(acc.text) and _VOWEL_START_RE.search(nxt.text))
+        sep = "_" if is_synalepha else " "
+        acc = LyricToken(
+            text=f"{acc.text}{sep}{nxt.text}",
+            x_rel=(acc.x_rel + nxt.x_rel) / 2.0,
+            syllabic=_combine_syllabic(acc.syllabic, nxt.syllabic),
+            verse=acc.verse,
+        )
+    return acc
+
+
+def detect_measure_notehead_xs(
+    crop: StaffCrop,
+    measure_index: int,
+    expected_notes: int,
+    *,
+    expected_measures: int | None = None,
+    page_img_cache: dict[str, Image.Image] | None = None,
+) -> list[float] | None:
+    """Detecta las posiciones X reales (normalizadas en [0, 1]) de las cabezas de nota en el PDF.
+
+    Elimina las 5 líneas horizontales del pentagrama y localiza los picos verticales de tinta
+    correspondientes a las notas reales grabadas por el autor en ese compás.
+    """
+    if (
+        expected_notes <= 0
+        or crop.page_image_path is None
+        or not crop.page_image_path.is_file()
+        or len(crop.measure_bounds_x) < 2
+    ):
+        return None
+    bounds = _fit_bounds_to_measures(crop.measure_bounds_x, expected_measures)
+    if measure_index < 0 or measure_index + 1 >= len(bounds):
+        return None
+
+    cache_key = str(crop.page_image_path)
+    if page_img_cache is not None and cache_key in page_img_cache:
+        img = page_img_cache[cache_key]
+    else:
+        img = Image.open(crop.page_image_path).convert("L")
+        if page_img_cache is not None:
+            page_img_cache[cache_key] = img
+
+    w, h = img.size
+    x0 = max(0, min(w - 1, int(bounds[measure_index])))
+    x1 = max(x0 + 1, min(w, int(bounds[measure_index + 1])))
+    cell_w = x1 - x0
+    if cell_w < 20:
+        return None
+
+    ls = max(4.0, float(crop.line_spacing or 10.0))
+    # Banda vertical del pentagrama con un pequeño margen arriba y abajo para líneas adicionales
+    y_top = crop.page_y_top if crop.page_y_top > 0 else crop.staff_y_top
+    y_bot = crop.page_y_bottom if crop.page_y_bottom > y_top else crop.staff_y_bottom
+    y0 = max(0, int(y_top - ls * 1.2))
+    y1 = min(h, int(y_bot + ls * 1.2))
+    if y1 - y0 < 12:
+        return None
+
+    arr = np.asarray(img.crop((x0, y0, x1, y1)))
+    dark = arr < 175
+    # Descartar filas horizontales de líneas del pentagrama (>50 % de tinta en el ancho del compás)
+    row_density = dark.mean(axis=1)
+    non_staff_rows = row_density < 0.50
+    if not np.any(non_staff_rows):
+        return None
+    clean = dark[non_staff_rows, :]
+
+    # En el primer compás del sistema omitir la zona izquierda de clave/armadura/compás
+    left_skip = 2
+    if measure_index == 0:
+        left_skip = min(int(cell_w * 0.35), max(4, int(round(ls * 2.8))))
+    right_skip = max(left_skip + 4, cell_w - 2)
+    if right_skip <= left_skip + 4:
+        return None
+
+    col_ink = clean[:, left_skip:right_skip].sum(axis=0).astype(np.float32)
+    if float(col_ink.max()) <= 0.0:
+        return None
+
+    k = max(3, int(round(ls * 0.55)))
+    if k % 2 == 0:
+        k += 1
+    kernel = np.ones(k, dtype=np.float32) / float(k)
+    smooth = np.convolve(col_ink, kernel, mode="same")
+
+    thresh = max(1.0, float(smooth.max()) * 0.24)
+    min_dist = max(4, int(round(ls * 0.95)))
+
+    # Detección voraz de picos locales separados al menos `min_dist` px
+    candidates: list[tuple[float, int]] = []
+    n_cols = len(smooth)
+    for i in range(1, n_cols - 1):
+        v = float(smooth[i])
+        if v >= thresh and v >= float(smooth[i - 1]) and v >= float(smooth[i + 1]):
+            candidates.append((v, i))
+    candidates.sort(key=lambda t: t[0], reverse=True)
+
+    picked: list[int] = []
+    for _val, idx in candidates:
+        if all(abs(idx - p) >= min_dist for p in picked):
+            picked.append(idx)
+            if len(picked) >= expected_notes + 3:
+                break
+
+    if len(picked) < expected_notes:
+        return None
+    if len(picked) > expected_notes:
+        # Conservar los `expected_notes` picos más fuertes (ya vienen ordenados por intensidad)
+        picked = picked[:expected_notes]
+    picked.sort()
+    return [round((left_skip + px) / float(cell_w), 4) for px in picked]
+
+
+def _spatial_assign_tokens_to_notes(
+    v_tokens: list[LyricToken],
+    note_xs: list[float],
+) -> dict[int, list[LyricToken]]:
+    """Asigna cada sílaba a la cabeza de nota real más próxima en X manteniendo orden monótono.
+
+    Permite que una misma nota reciba 2+ sílabas (sinalefa bajo la misma nota en el PDF) y que
+    otras notas queden vacías (melismas) sin desplazar el resto del compás.
+    """
+    m = len(note_xs)
+    if not v_tokens or m == 0:
+        return {}
+    buckets: dict[int, list[LyricToken]] = {}
+    last_j = 0
+    for tok in v_tokens:
+        best_j = min(range(last_j, m), key=lambda j: abs(tok.x_rel - note_xs[j]))
+        buckets.setdefault(best_j, []).append(tok)
+        last_j = best_j
+    return buckets
+
+
 def attach_lyrics_to_measures(
     measures: list[stream.Measure],
     tokens: list[LyricToken],
     *,
     left_margin: float = 0.08,
+    real_note_xs: list[float] | None = None,
 ) -> int:
     """Inyecta los `LyricToken` como `<lyric>` de `music21` en las notas cantables de los compases."""
     if not tokens or not measures:
@@ -678,7 +820,8 @@ def attach_lyrics_to_measures(
     if not singable:
         return 0
 
-    note_xs = [x for x, _ in singable]
+    use_spatial = real_note_xs is not None and len(real_note_xs) == len(singable)
+    note_xs = list(real_note_xs) if use_spatial and real_note_xs is not None else [x for x, _ in singable]
     by_verse: dict[int, list[LyricToken]] = {}
     for tok in tokens:
         by_verse.setdefault(tok.verse, []).append(tok)
@@ -686,27 +829,53 @@ def attach_lyrics_to_measures(
     attached = 0
     for verse, v_tokens in sorted(by_verse.items()):
         v_tokens.sort(key=lambda t: t.x_rel)
-        effective = (
-            _merge_synalepha_tokens(v_tokens, len(singable))
-            if len(v_tokens) > len(singable)
-            else v_tokens
-        )
-        mapping = _monotonic_align([t.x_rel for t in effective], note_xs)
-        for tok, note_idx in zip(effective, mapping, strict=False):
-            target_note = singable[note_idx][1]
-            lyr = note.Lyric(text=tok.text, number=verse, syllabic=tok.syllabic)
-            target_note.lyrics.append(lyr)
-            attached += 1
+        if use_spatial:
+            buckets = _spatial_assign_tokens_to_notes(v_tokens, note_xs)
+            for note_idx, group in sorted(buckets.items()):
+                merged_tok = _join_token_group(group)
+                target_note = singable[note_idx][1]
+                lyr = note.Lyric(text=merged_tok.text, number=verse, syllabic=merged_tok.syllabic)
+                target_note.lyrics.append(lyr)
+                attached += 1
+        else:
+            effective = (
+                _merge_synalepha_tokens(v_tokens, len(singable))
+                if len(v_tokens) > len(singable)
+                else v_tokens
+            )
+            mapping = _monotonic_align([t.x_rel for t in effective], note_xs)
+            for tok, note_idx in zip(effective, mapping, strict=False):
+                target_note = singable[note_idx][1]
+                lyr = note.Lyric(text=tok.text, number=verse, syllabic=tok.syllabic)
+                target_note.lyrics.append(lyr)
+                attached += 1
     return attached
 
 
 def attach_lyrics_by_measure(
     measures: list[stream.Measure],
     tokens_by_measure: dict[int, list[LyricToken]],
+    *,
+    crop: StaffCrop | None = None,
 ) -> int:
-    """Alinea las sílabas de cada compás estrictamente dentro de su compás correspondiente."""
+    """Alinea las sílabas de cada compás usando las posiciones X reales del PDF cuando existen."""
     attached = 0
+    page_cache: dict[str, Image.Image] = {}
     for m_idx, tokens in sorted(tokens_by_measure.items()):
         if 0 <= m_idx < len(measures) and tokens:
-            attached += attach_lyrics_to_measures([measures[m_idx]], tokens, left_margin=0.02)
+            m = measures[m_idx]
+            real_xs: list[float] | None = None
+            if crop is not None:
+                n_sing = len(_collect_singable_notes([m], left_margin=0.02))
+                if n_sing > 0:
+                    real_xs = detect_measure_notehead_xs(
+                        crop,
+                        m_idx,
+                        n_sing,
+                        expected_measures=len(measures),
+                        page_img_cache=page_cache,
+                    )
+            attached += attach_lyrics_to_measures(
+                [m], tokens, left_margin=0.02, real_note_xs=real_xs
+            )
     return attached

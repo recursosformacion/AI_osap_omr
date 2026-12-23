@@ -672,11 +672,14 @@ def assemble_score(
                         rest_m.insert(0, deepcopy(current_ks))
                     sys_built_measures.append(rest_m)
 
-            # Inyectar letra OCR compás a compás en partes vocales que tengan recorte de página
+            # Inyectar letra OCR compás a compás usando las coordenadas X reales del PDF
             if extract_lyrics:
                 tokens_by_m = lyrics_by_key.get((sys_idx, slot))
                 if tokens_by_m:
-                    lyrics_attached += attach_lyrics_by_measure(sys_built_measures, tokens_by_m)
+                    src_crop = entry[0].crop if entry is not None else None
+                    lyrics_attached += attach_lyrics_by_measure(
+                        sys_built_measures, tokens_by_m, crop=src_crop
+                    )
 
             for m_built in sys_built_measures:
                 parts[slot].append(m_built)
