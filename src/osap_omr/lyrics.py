@@ -414,6 +414,52 @@ def extract_lyrics_by_measure(
     line_gap = max(14.0, crop.line_spacing * 1.15)
     assigned = _assign_verses_by_y(raw_boxes, line_gap)
 
+    # Pasada quirúrgica por compás para sílabas cortas aisladas (ej. «rè» en compás 6) que DBNet
+    # puede omitir al escanear una franja ancha de varios compases.
+    present_verses_by_m: dict[int, set[int]] = {}
+    all_verses: set[int] = set()
+    for m_idx, verse, _bx0, _bx1, _cw, _txt in assigned:
+        present_verses_by_m.setdefault(m_idx, set()).add(verse)
+        all_verses.add(verse)
+
+    for m_idx in range(n_measures):
+        m_verses = present_verses_by_m.get(m_idx, set())
+        if len(m_verses) >= len(all_verses) and m_verses:
+            continue
+        mx0 = max(0, int(bounds[m_idx]) + 2)
+        mx1 = min(w, int(bounds[m_idx + 1]) - 2)
+        if mx1 - mx0 < 20:
+            continue
+        m_crop = img.crop((mx0, y0, mx1, y1))
+        if float((np.asarray(m_crop) < 185).mean()) < 0.002:
+            continue
+        m_res, _ = ocr(np.asarray(m_crop.convert("RGB")), use_cls=False)
+        if not m_res:
+            continue
+        cell_w = max(1.0, float(bounds[m_idx + 1] - bounds[m_idx]))
+        added = False
+        for box, text, score in m_res:
+            if float(score) < min_score or not text or _is_non_lyric(str(text)):
+                continue
+            xs = [float(pt[0]) + (mx0 - bounds[m_idx]) for pt in box]
+            ys = [float(pt[1]) for pt in box]
+            yc = sum(ys) / len(ys)
+            bx0 = max(0.0, min(xs))
+            bx1 = min(cell_w, max(xs))
+            w_tok = str(text).strip()
+            if not w_tok:
+                continue
+            # Evitar duplicar una caja que ya existía en este compás a la misma altura Y
+            if any(
+                em == m_idx and abs(eyc - yc) < line_gap * 0.55 and abs(ebx0 - bx0) < 25.0
+                for em, ebx0, _ebx1, _ecw, eyc, _etxt in raw_boxes
+            ):
+                continue
+            raw_boxes.append((m_idx, bx0, bx1, cell_w, yc, w_tok))
+            added = True
+        if added:
+            assigned = _assign_verses_by_y(raw_boxes, line_gap)
+
     by_measure = {}
     for m_idx, verse, bx0, bx1, cell_w, text in assigned:
         for tok in _split_box_into_syllables(text, bx0, bx1, cell_w):
@@ -689,6 +735,7 @@ def detect_measure_notehead_xs(
     *,
     expected_measures: int | None = None,
     page_img_cache: dict[str, Image.Image] | None = None,
+    first_lyric_x_rel: float | None = None,
 ) -> list[float] | None:
     """Detecta las posiciones X reales (normalizadas en [0, 1]) de las cabezas de nota en el PDF.
 
@@ -739,10 +786,15 @@ def detect_measure_notehead_xs(
         return None
     clean = dark[non_staff_rows, :]
 
-    # En el primer compás del sistema omitir la zona izquierda de clave/armadura/compás
+    # En el primer compás del sistema omitir la zona izquierda de clave/armadura/compás.
+    # Si ya conocemos dónde empieza la primera sílaba del compás, el margen izquierdo nunca
+    # puede contener notas cantables muy a la izquierda de esa primera sílaba.
     left_skip = 2
     if measure_index == 0:
         left_skip = min(int(cell_w * 0.35), max(4, int(round(ls * 2.8))))
+        if first_lyric_x_rel is not None and first_lyric_x_rel > 0.08:
+            lyric_skip = int(round(max(0.0, first_lyric_x_rel - 0.05) * cell_w))
+            left_skip = min(int(cell_w * 0.60), max(left_skip, lyric_skip))
     right_skip = max(left_skip + 4, cell_w - 2)
     if right_skip <= left_skip + 4:
         return None
@@ -868,12 +920,14 @@ def attach_lyrics_by_measure(
             if crop is not None:
                 n_sing = len(_collect_singable_notes([m], left_margin=0.02))
                 if n_sing > 0:
+                    first_x = min((t.x_rel for t in tokens), default=None)
                     real_xs = detect_measure_notehead_xs(
                         crop,
                         m_idx,
                         n_sing,
                         expected_measures=len(measures),
                         page_img_cache=page_cache,
+                        first_lyric_x_rel=first_x,
                     )
             attached += attach_lyrics_to_measures(
                 [m], tokens, left_margin=0.02, real_note_xs=real_xs
