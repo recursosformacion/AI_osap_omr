@@ -14,9 +14,10 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 from xml.etree import ElementTree as ET
 
-from music21 import clef, converter, key, layout, meter, note, stream
+from music21 import clef, converter, key, layout, meter, note, stream, tempo
 
 from osap_omr.layout import StaffCrop
 from osap_omr.lyrics import (
@@ -146,6 +147,48 @@ def _part_abbrev(slot: int, max_staves: int, *, satb_a_cappella: bool = False) -
     if max_staves == 2:
         return ["Pno.", "Pno."][slot]
     return f"P{slot + 1}"
+
+
+_TEMPO_WORD_BPM: tuple[tuple[str, float], ...] = (
+    ("larghissimo", 40.0),
+    ("grave", 44.0),
+    ("largo", 48.0),
+    ("lento", 52.0),
+    ("adagio", 56.0),
+    ("poco andante", 64.0),
+    ("andantino", 78.0),
+    ("andante", 72.0),
+    ("moderato", 96.0),
+    ("allegretto", 108.0),
+    ("allegro", 126.0),
+    ("vivace", 144.0),
+    ("presto", 168.0),
+)
+
+
+def _parse_tempo_mark(tempo_str: str | None) -> tempo.MetronomeMark | None:
+    """Convierte una indicación OCR de tempo (p. ej. 'Poco andante (♩ = ca. 54)') en MetronomeMark."""
+    if not tempo_str:
+        return None
+    raw = str(tempo_str).strip()
+    if not raw:
+        return None
+    bpm: float | None = None
+    m_num = re.search(r"=\s*(?:ca\.?|circa|aprox\.?)?\s*(\d{2,3})\b", raw, re.IGNORECASE)
+    if m_num:
+        val = float(m_num.group(1))
+        if 24.0 <= val <= 240.0:
+            bpm = val
+    if bpm is None:
+        low = raw.lower()
+        for word, default_bpm in _TEMPO_WORD_BPM:
+            if word in low:
+                bpm = default_bpm
+                break
+    if bpm is None:
+        return None
+    label = re.sub(r"\([^)]*\)", "", raw).strip(" -·,;") or None
+    return tempo.MetronomeMark(text=label, number=bpm)
 
 
 def _postprocess_musicxml_layout(
@@ -733,6 +776,13 @@ def assemble_score(
 
     for p in parts:
         score.append(p)
+
+    # Inyectar indicación de tempo/BPM en el compás 1 de la primera parte si el encabezado la trae
+    mm = _parse_tempo_mark(score_metadata.tempo if score_metadata else None)
+    if mm is not None and parts:
+        first_measures = list(parts[0].getElementsByClass(stream.Measure))
+        if first_measures:
+            first_measures[0].insert(0, mm)
 
     # Aplicar reglas de conocimiento musical antes de escribir el MusicXML
     rules_report = apply_musical_rules(score)

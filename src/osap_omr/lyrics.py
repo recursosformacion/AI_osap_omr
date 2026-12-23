@@ -433,7 +433,7 @@ def extract_lyrics_by_measure(
         m_crop = img.crop((mx0, y0, mx1, y1))
         if float((np.asarray(m_crop) < 185).mean()) < 0.002:
             continue
-        m_res, _ = ocr(np.asarray(m_crop.convert("RGB")), use_cls=False)
+        m_res, _ = ocr(np.asarray(m_crop))
         if not m_res:
             continue
         cell_w = max(1.0, float(bounds[m_idx + 1] - bounds[m_idx]))
