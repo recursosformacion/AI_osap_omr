@@ -34,6 +34,9 @@ HEADER_H = 54
 BODY_H = VIDEO_H - HEADER_H
 VIDEO_FPS = 20
 PLAYHEAD_X = 280
+INTRO_SECONDS = 5.0
+SITE_URL_DISPLAY = "openmusicrepository.com"
+SITE_URL_FULL = "https://app.openmusicrepository.com"
 
 _PATH_LINE_RE = re.compile(r"M\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+L\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)")
 _TIMES_FONT_RE = re.compile(r'font-family="Times(?: New Roman)?(?:,\s*serif)?"', re.IGNORECASE)
@@ -342,13 +345,150 @@ def _render_landscape_pages_and_boxes(
     return page_images, measure_boxes, staff_boxes
 
 
-def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    for cand in ("arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "segoeui.ttf"):
+def _load_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = (
+        ("LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf", "segoeuib.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "arial.ttf")
+        if bold
+        else ("LiberationSans-Regular.ttf", "DejaVuSans.ttf", "arial.ttf", "segoeui.ttf")
+    )
+    for cand in candidates:
         try:
             return ImageFont.truetype(cand, size=size)
         except OSError:
             continue
     return ImageFont.load_default()
+
+
+def _find_osap_logo() -> Path | None:
+    candidates = [
+        Path(__file__).resolve().parent / "assets" / "osap-logo.png",
+        Path("/home/ocw/openmusicrepository.com/app/android-chrome-192x192.png"),
+        Path("d:/Proyectos/AI_OSAP/osap-api/web/public/android-chrome-192x192.png"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max_w: int, max_lines: int = 2) -> list[str]:
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    cur = words[0]
+    for w in words[1:]:
+        test = f"{cur} {w}"
+        bb = draw.textbbox((0, 0), test, font=font)
+        if bb[2] - bb[0] <= max_w:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+            if len(lines) >= max_lines - 1:
+                break
+    lines.append(cur)
+    # Si quedaron palabras sin caber en la última línea, truncar limpio con …
+    if len(" ".join(lines).split()) < len(words):
+        last = lines[-1]
+        while last and draw.textbbox((0, 0), last + "…", font=font)[2] > max_w:
+            last = last[:-1].rstrip()
+        lines[-1] = (last + "…") if last else "…"
+    return lines[:max_lines]
+
+
+def _render_intro_frame(
+    *,
+    title: str,
+    subtitle: str,
+    author_name: str | None = None,
+) -> Image.Image:
+    """Genera la carátula inicial de 5 segundos (1280×720) con logo, dirección, título, voz y autor público."""
+    bg = Image.new("RGBA", (VIDEO_W, VIDEO_H), (30, 51, 45, 255))
+    draw = ImageDraw.Draw(bg)
+
+    # Panel central elegante con borde suave
+    pad_x, pad_y = 96, 68
+    draw.rounded_rectangle(
+        [pad_x, pad_y, VIDEO_W - pad_x, VIDEO_H - pad_y],
+        radius=28,
+        fill=(22, 38, 34, 255),
+        outline=(124, 58, 237, 170),
+        width=3,
+    )
+
+    # Logo OSAP centrado arriba
+    y_cursor = pad_y + 42
+    logo_path = _find_osap_logo()
+    logo_size = 112
+    if logo_path is not None:
+        try:
+            logo_im = Image.open(logo_path).convert("RGBA").resize((logo_size, logo_size), Image.Resampling.LANCZOS)
+            bg.alpha_composite(logo_im, ((VIDEO_W - logo_size) // 2, y_cursor))
+            y_cursor += logo_size + 18
+        except Exception:
+            logo_path = None
+    if logo_path is None:
+        cx, cy, r = VIDEO_W // 2, y_cursor + 48, 48
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(124, 58, 237, 255))
+        f_mark = _load_font(34, bold=True)
+        bb = draw.textbbox((0, 0), "OSAP", font=f_mark)
+        draw.text((cx - (bb[2] - bb[0]) // 2, cy - (bb[3] - bb[1]) // 2 - 4), "OSAP", fill=(255, 255, 255), font=f_mark)
+        y_cursor += 112
+
+    # Dirección web destacada
+    f_url = _load_font(22, bold=True)
+    bb_url = draw.textbbox((0, 0), SITE_URL_DISPLAY, font=f_url)
+    draw.text(((VIDEO_W - (bb_url[2] - bb_url[0])) // 2, y_cursor), SITE_URL_DISPLAY, fill=(196, 181, 253), font=f_url)
+    y_cursor += 54
+
+    # Separador fino
+    draw.line([(VIDEO_W // 2 - 140, y_cursor), (VIDEO_W // 2 + 140, y_cursor)], fill=(124, 58, 237, 140), width=2)
+    y_cursor += 32
+
+    # Título de la obra (grande, 1–2 líneas)
+    f_title = _load_font(46, bold=True)
+    title_lines = _wrap_text(draw, title.strip() or "Partitura", f_title, VIDEO_W - pad_x * 2 - 96, max_lines=2)
+    for line in title_lines:
+        bb = draw.textbbox((0, 0), line, font=f_title)
+        draw.text(((VIDEO_W - (bb[2] - bb[0])) // 2, y_cursor), line, fill=(255, 255, 255), font=f_title)
+        y_cursor += 58
+
+    y_cursor += 16
+
+    # Pastilla con la voz / modo
+    f_voice = _load_font(26, bold=True)
+    voice_txt = subtitle.strip() or "Tutti (todas las voces)"
+    bb_v = draw.textbbox((0, 0), voice_txt, font=f_voice)
+    vw, vh = bb_v[2] - bb_v[0], bb_v[3] - bb_v[1]
+    pill_x0 = (VIDEO_W - vw) // 2 - 28
+    pill_x1 = (VIDEO_W + vw) // 2 + 28
+    pill_y0 = y_cursor
+    pill_y1 = y_cursor + vh + 24
+    draw.rounded_rectangle([pill_x0, pill_y0, pill_x1, pill_y1], radius=24, fill=(124, 58, 237, 255))
+    draw.text(((VIDEO_W - vw) // 2, pill_y0 + 10), voice_txt, fill=(255, 255, 255), font=f_voice)
+    y_cursor = pill_y1 + 28
+
+    # Nombre público de la persona (si existe)
+    clean_author = (author_name or "").strip()
+    if clean_author:
+        f_author = _load_font(22)
+        author_txt = f"Preparado por {clean_author[:64]}"
+        bb_a = draw.textbbox((0, 0), author_txt, font=f_author)
+        draw.text(((VIDEO_W - (bb_a[2] - bb_a[0])) // 2, y_cursor), author_txt, fill=(216, 235, 228), font=f_author)
+
+    # Pie discreto con la dirección completa
+    f_foot = _load_font(16)
+    foot_txt = f"{SITE_URL_FULL}  ·  Partitura sincronizada y ensayo coral"
+    bb_f = draw.textbbox((0, 0), foot_txt, font=f_foot)
+    draw.text(
+        ((VIDEO_W - (bb_f[2] - bb_f[0])) // 2, VIDEO_H - pad_y - 36),
+        foot_txt,
+        fill=(148, 179, 169),
+        font=f_foot,
+    )
+
+    return bg.convert("RGB")
 
 
 def _compose_page_with_highlight(
@@ -383,6 +523,7 @@ def _encode_video_from_layout(
     subtitle: str,
     highlight_part_index: int | None,
     total_duration_s: float,
+    author_name: str | None = None,
 ) -> Path:
     ffmpeg_exe = shutil.which("ffmpeg")
     if not ffmpeg_exe:
@@ -394,6 +535,9 @@ def _encode_video_from_layout(
     ]
     font_title = _load_font(21)
     font_sub = _load_font(16)
+    intro_frames = int(round(INTRO_SECONDS * VIDEO_FPS))
+    intro_ms = int(round(INTRO_SECONDS * 1000))
+    intro_bytes = _render_intro_frame(title=title, subtitle=subtitle, author_name=author_name).tobytes()
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -413,6 +557,8 @@ def _encode_video_from_layout(
         "pipe:0",
         "-i",
         str(audio_path),
+        "-af",
+        f"adelay={intro_ms}:all=1",
         "-c:v",
         "libx264",
         "-preset",
@@ -446,6 +592,9 @@ def _encode_video_from_layout(
         ribbon_img = highlighted_pages[0] if is_ribbon else None
 
         try:
+            for _ in range(intro_frames):
+                proc.stdin.write(intro_bytes)
+
             for f_i in range(n_frames):
                 t = f_i / VIDEO_FPS
                 while m_idx + 1 < n_measures and t >= measure_boxes[m_idx].end_s:
@@ -517,6 +666,7 @@ def synthesize_rehearsal_video(
     part_index: int | None = None,
     bpm_override: float | None = None,
     title: str | None = None,
+    author_name: str | None = None,
 ) -> Path:
     """Genera un vídeo MP4 HD con partitura completa sincronizada, voz resaltada y audio FluidSynth."""
     eff_mode = mode.strip().lower() if mode else "focus"
@@ -560,6 +710,7 @@ def synthesize_rehearsal_video(
             subtitle=part_label,
             highlight_part_index=hl_idx,
             total_duration_s=total_s,
+            author_name=author_name,
         )
 
 
@@ -570,6 +721,7 @@ def synthesize_all_voices_video_pack(
     bpm_override: float | None = None,
     title: str | None = None,
     include_tutti: bool = True,
+    author_name: str | None = None,
 ) -> Path:
     """Genera un ZIP con un vídeo MP4 por cada voz (en modo voz destacada + coro) y opcionalmente Tutti.
 
@@ -611,6 +763,7 @@ def synthesize_all_voices_video_pack(
                 subtitle=f"{p.part_name} destacada + coro",
                 highlight_part_index=p.part_index,
                 total_duration_s=total_s,
+                author_name=author_name,
             )
             generated_files.append(mp4_path)
 
@@ -633,6 +786,7 @@ def synthesize_all_voices_video_pack(
                 subtitle="Tutti (todas las voces)",
                 highlight_part_index=None,
                 total_duration_s=total_s,
+                author_name=author_name,
             )
             generated_files.append(mp4_tutti)
 

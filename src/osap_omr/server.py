@@ -1003,7 +1003,10 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         part_index: Annotated[int | None, Query(ge=1)] = None,
         unrolled: Annotated[bool, Query()] = False,
         bpm: Annotated[float | None, Query(ge=30.0, le=220.0)] = None,
+        author_name: Annotated[str | None, Query()] = None,
     ) -> FileResponse:
+        import hashlib
+
         state = manager.get(job_id)
         if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
             raise HTTPException(status_code=404, detail="MusicXML no disponible")
@@ -1015,7 +1018,9 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
                 unroll_musicxml(src_xml, unrolled_xml)
             src_xml = unrolled_xml
-        tag = f"v4_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}"
+        clean_author = (author_name or "").strip()[:80]
+        a_tag = hashlib.md5(clean_author.encode("utf-8")).hexdigest()[:6] if clean_author else "anon"
+        tag = f"v5_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_{a_tag}"
         target = job_dir / "video" / f"{stem}_{tag}.mp4"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
@@ -1026,6 +1031,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
                     part_index=part_index,
                     bpm_override=bpm,
                     title=stem,
+                    author_name=clean_author or None,
                 )
             except Exception as exc:
                 raise HTTPException(status_code=500, detail=f"Error generando vídeo MP4: {exc}") from exc
@@ -1037,7 +1043,10 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         unrolled: Annotated[bool, Query()] = False,
         bpm: Annotated[float | None, Query(ge=30.0, le=220.0)] = None,
         include_tutti: Annotated[bool, Query()] = True,
+        author_name: Annotated[str | None, Query()] = None,
     ) -> FileResponse:
+        import hashlib
+
         state = manager.get(job_id)
         if state is None or not state.musicxml_path or not Path(state.musicxml_path).is_file():
             raise HTTPException(status_code=404, detail="MusicXML no disponible")
@@ -1049,7 +1058,9 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             if not unrolled_xml.is_file() or unrolled_xml.stat().st_mtime < src_xml.stat().st_mtime:
                 unroll_musicxml(src_xml, unrolled_xml)
             src_xml = unrolled_xml
-        tag = f"v4_pack_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_t{1 if include_tutti else 0}"
+        clean_author = (author_name or "").strip()[:80]
+        a_tag = hashlib.md5(clean_author.encode("utf-8")).hexdigest()[:6] if clean_author else "anon"
+        tag = f"v5_pack_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_t{1 if include_tutti else 0}_{a_tag}"
         target = job_dir / "video" / f"{stem}_{tag}.zip"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
@@ -1059,6 +1070,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
                     bpm_override=bpm,
                     title=stem,
                     include_tutti=include_tutti,
+                    author_name=clean_author or None,
                 )
             except Exception as exc:
                 raise HTTPException(status_code=500, detail=f"Error generando pack de vídeos: {exc}") from exc
