@@ -67,7 +67,7 @@ def _svg_to_png_bytes(svg_str: str, width: int) -> bytes:
         serif = "Times New Roman"
         sans = "Arial"
 
-    patched_svg = _TIMES_FONT_RE.sub(f'font-family="{serif}, serif"', svg_str)
+    patched_svg = _TIMES_FONT_RE.sub(f'font-family="{serif}, serif"', svg_str).replace("\u203f", "_")
     return resvg_py.svg_to_bytes(
         svg_string=patched_svg,
         width=width,
@@ -152,7 +152,7 @@ def _render_landscape_pages_and_boxes(
             "header": "none",
         }
     )
-    tk.loadData(xml_path.read_text(encoding="utf-8", errors="ignore"))
+    tk.loadData(xml_path.read_text(encoding="utf-8", errors="ignore").replace("\u203f", "_"))
     ribbon_svg = tk.renderToSVG(1)
     r_root = ET.fromstring(ribbon_svg)
     r_inner_vb = None
@@ -253,7 +253,7 @@ def _render_landscape_pages_and_boxes(
             "header": "none",
         }
     )
-    tk.loadData(xml_path.read_text(encoding="utf-8", errors="ignore"))
+    tk.loadData(xml_path.read_text(encoding="utf-8", errors="ignore").replace("\u203f", "_"))
     n_pages = max(1, int(tk.getPageCount()))
 
     page_images: list[Image.Image] = []
