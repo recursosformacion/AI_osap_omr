@@ -40,6 +40,7 @@ SITE_URL_FULL = "https://app.openmusicrepository.com"
 
 _PATH_LINE_RE = re.compile(r"M\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+L\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)")
 _TIMES_FONT_RE = re.compile(r'font-family="Times(?: New Roman)?(?:,\s*serif)?"', re.IGNORECASE)
+_LEIPZIG_ELISION_RE = re.compile(r'<tspan\s+font-family="Leipzig"[^>]*>\ue551</tspan>')
 
 
 def _svg_to_png_bytes(svg_str: str, width: int) -> bytes:
@@ -67,7 +68,16 @@ def _svg_to_png_bytes(svg_str: str, width: int) -> bytes:
         serif = "Times New Roman"
         sans = "Arial"
 
-    patched_svg = _TIMES_FONT_RE.sub(f'font-family="{serif}, serif"', svg_str).replace("\u203f", "_")
+    has_dejavu_sans = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").is_file()
+    elision_replacement = (
+        '<tspan font-family="DejaVu Sans" font-size="380px">\u203f</tspan>'
+        if has_dejavu_sans
+        else '<tspan font-size="380px">_</tspan>'
+    )
+    patched_svg = _TIMES_FONT_RE.sub(f'font-family="{serif}, serif"', svg_str)
+    patched_svg = _LEIPZIG_ELISION_RE.sub(elision_replacement, patched_svg)
+    if not has_dejavu_sans:
+        patched_svg = patched_svg.replace("\u203f", "_")
     return resvg_py.svg_to_bytes(
         svg_string=patched_svg,
         width=width,

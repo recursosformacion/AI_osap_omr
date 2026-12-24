@@ -90,3 +90,58 @@ def test_detect_measure_notehead_xs_on_synthetic_staff(tmp_path: Path) -> None:
     expected_rel = [(cx - 10) / 390.0 for cx in true_xs]
     for got, exp in zip(detected, expected_rel, strict=True):
         assert abs(got - exp) < 0.04
+
+
+def test_postprocess_expands_synalepha_to_musicxml_elision(tmp_path: Path) -> None:
+    from xml.etree import ElementTree as ET
+
+    from osap_omr.assembler import _postprocess_musicxml_layout
+
+    xml_file = tmp_path / "syn.musicxml"
+    xml_file.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Voz</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch><duration>1</duration><type>eighth</type>
+        <lyric number="1"><syllabic>middle</syllabic><text>tre_al</text></lyric>
+      </note>
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch><duration>1</duration><type>eighth</type>
+        <lyric number="1"><syllabic>single</syllabic><text>que_ens</text></lyric>
+      </note>
+    </measure>
+  </part>
+</score-partwise>
+""",
+        encoding="utf-8",
+    )
+    _postprocess_musicxml_layout(
+        xml_file,
+        title="Test",
+        subtitle=None,
+        composer=None,
+        max_staves=1,
+        hidden_measures_by_part_idx={},
+        shown_measures_by_part_idx={},
+    )
+    root = ET.parse(xml_file).getroot()
+    lyrics = root.findall(".//lyric")
+    assert len(lyrics) == 2
+    assert lyrics[0].attrib.get("number") == "1"
+    assert [(c.tag, c.text) for c in lyrics[0]] == [
+        ("syllabic", "end"),
+        ("text", "tre"),
+        ("elision", " "),
+        ("syllabic", "begin"),
+        ("text", "al"),
+    ]
+    assert [(c.tag, c.text) for c in lyrics[1]] == [
+        ("syllabic", "single"),
+        ("text", "que"),
+        ("elision", " "),
+        ("syllabic", "single"),
+        ("text", "ens"),
+    ]

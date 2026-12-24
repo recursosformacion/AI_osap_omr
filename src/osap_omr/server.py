@@ -1039,7 +1039,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             src_xml = unrolled_xml
         clean_author = (author_name or "").strip()[:80]
         a_tag = hashlib.md5(clean_author.encode("utf-8")).hexdigest()[:6] if clean_author else "anon"
-        tag = f"v6_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_{a_tag}"
+        tag = f"v7_{mode}_p{part_index or 0}_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_{a_tag}"
         target = job_dir / "video" / f"{stem}_{tag}.mp4"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:
@@ -1079,7 +1079,7 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             src_xml = unrolled_xml
         clean_author = (author_name or "").strip()[:80]
         a_tag = hashlib.md5(clean_author.encode("utf-8")).hexdigest()[:6] if clean_author else "anon"
-        tag = f"v6_pack_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_t{1 if include_tutti else 0}_{a_tag}"
+        tag = f"v7_pack_{'u' if unrolled else 'o'}_b{int(bpm) if bpm else 0}_t{1 if include_tutti else 0}_{a_tag}"
         target = job_dir / "video" / f"{stem}_{tag}.zip"
         if not target.is_file() or target.stat().st_mtime < src_xml.stat().st_mtime:
             try:

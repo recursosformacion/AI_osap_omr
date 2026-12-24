@@ -299,6 +299,42 @@ def _postprocess_musicxml_layout(
                     sd = ET.SubElement(attrs, "staff-details")
                 sd.attrib["print-object"] = "no" if m_num in hide_set else "yes"
 
+    # 4. Expandir sinalefas ("tre_al", "ta_o") a etiquetas estándar MusicXML <elision> </elision>
+    # preservando los límites exactos de palabra (<syllabic>) para lectores de voz y editores.
+    for lyric_el in root.findall(".//lyric"):
+        text_els = lyric_el.findall("text")
+        if len(text_els) != 1:
+            continue
+        raw_txt = (text_els[0].text or "").strip()
+        if "_" not in raw_txt and "\u203f" not in raw_txt:
+            continue
+        parts_txt = [p.strip() for p in re.split(r"[_‿]+", raw_txt) if p.strip()]
+        if len(parts_txt) < 2:
+            continue
+        syl_el = lyric_el.find("syllabic")
+        orig_syl = (syl_el.text or "single").strip() if syl_el is not None else "single"
+        # Preservar atributos (number="1"...) y otros hijos opcionales (p. ej. <extend>)
+        orig_attrib = dict(lyric_el.attrib)
+        extra_children = [ch for ch in list(lyric_el) if ch.tag not in ("syllabic", "text", "elision")]
+        lyric_el.clear()
+        lyric_el.attrib.update(orig_attrib)
+        for idx_p, seg in enumerate(parts_txt):
+            if idx_p > 0:
+                el_tag = ET.SubElement(lyric_el, "elision")
+                el_tag.text = " "
+            if idx_p == 0:
+                seg_syl = "end" if orig_syl in ("middle", "end") else "single"
+            elif idx_p == len(parts_txt) - 1:
+                seg_syl = "begin" if orig_syl in ("begin", "middle") else "single"
+            else:
+                seg_syl = "single"
+            s_tag = ET.SubElement(lyric_el, "syllabic")
+            s_tag.text = seg_syl
+            t_tag = ET.SubElement(lyric_el, "text")
+            t_tag.text = seg
+        for ch in extra_children:
+            lyric_el.append(ch)
+
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="unicode")
     header = '<?xml version="1.0" encoding="utf-8"?>\n'
