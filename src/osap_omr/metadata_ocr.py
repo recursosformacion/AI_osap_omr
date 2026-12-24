@@ -152,11 +152,26 @@ def extract_score_metadata(
         if len(center_boxes) >= 2:
             subtitle = center_boxes[1][4]
 
-    # 3. Tempo / carácter: caja a la izquierda cerca del pentagrama (xc < 0.42, yc >= 0.55)
-    left_low = [b for b in boxes if b[0] < 0.42 and b[1] >= 0.55]
+    # 3. Tempo / carácter: cajas cerca del pentagrama (yc >= 0.55, xc < 0.55)
+    # Priorizamos líneas que contengan un término de tempo o marca metronómica ("= 54", "= ca. 54")
+    # para no mezclar el nombre del letrista (p. ej. "Josep Ma Rovira") con el tempo.
+    left_low = [b for b in boxes if b[0] < 0.55 and b[1] >= 0.55]
     if left_low:
-        left_low.sort(key=lambda b: b[0])
-        tempo = " ".join(b[4] for b in left_low[:2])
+        left_low.sort(key=lambda b: (round(b[1] * 8), b[0]))
+        tempo_re = re.compile(
+            r"(?:=\s*(?:ca\.?)?\s*\d{2,3}|andante|allegro|adagio|largo|lento|moderato|vivace|presto|mosso|grave)",
+            re.IGNORECASE,
+        )
+        tempo_boxes = [b for b in left_low if tempo_re.search(b[4])]
+        if tempo_boxes:
+            # Incluir también cualquier caja en la misma línea Y que el tempo (p. ej. "(= ca. 54)" a su derecha)
+            ty = tempo_boxes[0][1]
+            same_row = [b for b in left_low if abs(b[1] - ty) <= 0.12]
+            same_row.sort(key=lambda b: b[0])
+            tempo = " ".join(b[4] for b in same_row[:3])
+        else:
+            left_low.sort(key=lambda b: b[0])
+            tempo = " ".join(b[4] for b in left_low[:2])
 
     def _clean(val: str | None) -> str | None:
         if not val:

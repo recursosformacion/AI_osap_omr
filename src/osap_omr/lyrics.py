@@ -385,8 +385,9 @@ def extract_lyrics_by_measure(
             abs_x1 = min(float(cx1), max(xs))
             yc = sum(ys) / len(ys)
 
-            # Si la caja cruza una barra de compás, repartir cada palabra/sílaba según su X proporcional
-            raw_text = str(text).strip()
+            # Preservar guiones impresos con espacios alrededor ("cla - rors" -> "cla-rors") antes de
+            # repartir palabras por barra de compás, para no perder ningún <syllabic> del original.
+            raw_text = re.sub(r"\s*[-–—]\s*", "-", str(text).strip())
             box_span = max(1.0, abs_x1 - abs_x0)
             total_len = max(1, len(raw_text))
             for m_word in re.finditer(r"\S+", raw_text):
@@ -395,6 +396,33 @@ def extract_lyrics_by_measure(
                     continue
                 wx0 = abs_x0 + (m_word.start() / total_len) * box_span
                 wx1 = abs_x0 + (m_word.end() / total_len) * box_span
+                # Si una palabra con guiones ("cla-rors", "es-guard") cruza o queda dentro de un compás,
+                # dividirla por sus sílabas manteniendo su syllabic exacto (begin/middle/end)
+                if "-" in w_tok:
+                    sub_toks = _split_box_into_syllables(w_tok, wx0, wx1, float(w))
+                    for st in sub_toks:
+                        st_x = st.x_rel * float(w)
+                        m_idx = n_measures - 1
+                        for idx in range(n_measures):
+                            if st_x < bounds[idx + 1]:
+                                m_idx = idx
+                                break
+                        m_x0 = float(bounds[m_idx])
+                        m_x1 = float(bounds[m_idx + 1])
+                        cell_w = max(1.0, m_x1 - m_x0)
+                        # Codificar el guion real en el texto para que _split_box_into_syllables lo conserve
+                        tagged = st.text
+                        if st.syllabic == "begin":
+                            tagged = f"{st.text}-"
+                        elif st.syllabic == "middle":
+                            tagged = f"-{st.text}-"
+                        elif st.syllabic == "end":
+                            tagged = f"-{st.text}"
+                        half_w = max(2.0, (wx1 - wx0) / max(2, len(sub_toks) * 2))
+                        bx0 = max(0.0, (st_x - half_w) - m_x0)
+                        bx1 = min(cell_w, (st_x + half_w) - m_x0)
+                        raw_boxes.append((m_idx, bx0, bx1, cell_w, yc, tagged))
+                    continue
                 x_mid = (wx0 + wx1) / 2.0
                 m_idx = n_measures - 1
                 for idx in range(n_measures):
@@ -468,6 +496,56 @@ def extract_lyrics_by_measure(
 
     for tokens in by_measure.values():
         tokens.sort(key=lambda t: (t.verse, t.x_rel))
+
+    # Coherencia de guiones entre sílabas consecutivas del mismo verso en el sistema:
+    # 1) Si el siguiente token empieza con guion ("middle"/"end") y el anterior era "single", promover a "begin"
+    #    (p. ej. "d'al" en compás 3 seguido de "-ba-da," en compás 4).
+    # 2) Si entre dos tokens consecutivos hay un guion impreso real en los píxeles del PDF (banda media),
+    #    enlazarlos con begin/middle/end sin inventar nada.
+    strip_arr = np.asarray(img.crop((0, y0, w, y1)))
+    verses_present = sorted({t.verse for toks in by_measure.values() for t in toks})
+    for v_num in verses_present:
+        seq: list[tuple[int, LyricToken, float]] = []
+        for m_idx in sorted(by_measure):
+            m_x0 = float(bounds[m_idx])
+            m_w = max(1.0, float(bounds[m_idx + 1] - bounds[m_idx]))
+            for tok in by_measure[m_idx]:
+                if tok.verse == v_num:
+                    seq.append((m_idx, tok, m_x0 + tok.x_rel * m_w))
+        for i in range(len(seq) - 1):
+            _m1, t1, x1_abs = seq[i]
+            _m2, t2, x2_abs = seq[i + 1]
+            # Caso 1: guion ya leído en t2 pero faltaba en t1
+            if t2.syllabic in ("middle", "end") and t1.syllabic == "single":
+                t1.syllabic = "begin"
+                continue
+            if t1.syllabic in ("begin", "middle") and t2.syllabic == "single":
+                t2.syllabic = "end"
+                continue
+            # Caso 2: comprobar si hay un guion impreso real en el hueco entre t1 y t2
+            if t1.syllabic in ("single", "end") and t2.syllabic in ("single", "begin"):
+                if t1.text.endswith((".", ",", ";", ":", "!", "?")):
+                    continue
+                gx0 = int(x1_abs + max(14.0, len(t1.text) * 6.5))
+                gx1 = int(x2_abs - max(14.0, len(t2.text) * 6.5))
+                if gx1 > gx0 + 6 and (gx1 - gx0) < 220:
+                    # Buscar banda vertical del verso (mitad superior para v1, inferior para v2)
+                    sh = strip_arr.shape[0]
+                    if len(verses_present) >= 2:
+                        band_y0 = int(sh * (0.12 if v_num == 1 else 0.55))
+                        band_y1 = int(sh * (0.48 if v_num == 1 else 0.88))
+                    else:
+                        band_y0 = int(sh * 0.25)
+                        band_y1 = int(sh * 0.75)
+                    if band_y1 > band_y0 + 4:
+                        patch = strip_arr[band_y0:band_y1, max(0, gx0) : min(w, gx1)] < 175
+                        ink_px = int(patch.sum())
+                        col_w = int(patch.any(axis=0).sum())
+                        row_h = int(patch.any(axis=1).sum())
+                        if 8 <= ink_px <= 90 and 5 <= col_w <= 22 and 1 <= row_h <= 8:
+                            t1.syllabic = "middle" if t1.syllabic == "end" else "begin"
+                            t2.syllabic = "middle" if t2.syllabic == "begin" else "end"
+
     return by_measure
 
 
