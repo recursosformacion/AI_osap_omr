@@ -42,9 +42,9 @@ _PATH_LINE_RE = re.compile(r"M\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+L\s*(-?
 _TIMES_FONT_RE = re.compile(r'font-family="Times(?: New Roman)?(?:,\s*serif)?"', re.IGNORECASE)
 _LEIPZIG_ELISION_RE = re.compile(r'<tspan\s+font-family="Leipzig"[^>]*>\ue551</tspan>')
 _SYL_ELISION_PAIR_RE = re.compile(
-    r'(<text\s+x="(-?\d+(?:\.\d+)?)"\s+y="(-?\d+(?:\.\d+)?)"[^>]*>.*?)'
+    r'(<text\s+x="(-?\d+(?:\.\d+)?)"\s+y="(-?\d+(?:\.\d+)?)"[^>]*>(?:(?!</text>).)*?)'
     r'<tspan\s+font-family="Leipzig"[^>]*>\ue551</tspan>'
-    r'(.*?</text>)(\s*</g>\s*<g[^>]*class="syl"[^>]*>\s*<text\s+x="(-?\d+(?:\.\d+)?)"\s+y="(-?\d+(?:\.\d+)?)"[^>]*>)',
+    r'((?:(?!</text>).)*?</text>)(\s*</g>\s*<g[^>]*class="syl"[^>]*>\s*<text\s+x="(-?\d+(?:\.\d+)?)"\s+y="(-?\d+(?:\.\d+)?)"[^>]*>)',
     re.DOTALL,
 )
 
