@@ -42,13 +42,65 @@ class AboveStaffAnnotation:
     x_rel: float = 0.0
 
 
+def _connected_components_mask(ink: np.ndarray) -> list[tuple[int, int, int, int, np.ndarray]]:
+    """Extrae componentes 8-conectados de una máscara booleana pequeña.
+
+    Devuelve `(x0, y0, x1, y1, comp_mask)` en coordenadas locales de `ink`.
+    """
+    h, w = ink.shape
+    visited = np.zeros((h, w), dtype=bool)
+    ys, xs = np.nonzero(ink)
+    comps: list[tuple[int, int, int, int, np.ndarray]] = []
+    for sy, sx in zip(ys.tolist(), xs.tolist(), strict=True):
+        if visited[sy, sx]:
+            continue
+        stack = [(sy, sx)]
+        visited[sy, sx] = True
+        pts_y: list[int] = []
+        pts_x: list[int] = []
+        min_x = max_x = sx
+        min_y = max_y = sy
+        while stack:
+            cy, cx = stack.pop()
+            pts_y.append(cy)
+            pts_x.append(cx)
+            if cx < min_x:
+                min_x = cx
+            elif cx > max_x:
+                max_x = cx
+            if cy < min_y:
+                min_y = cy
+            elif cy > max_y:
+                max_y = cy
+            y_lo = max(0, cy - 1)
+            y_hi = min(h - 1, cy + 1)
+            x_lo = max(0, cx - 1)
+            x_hi = min(w - 1, cx + 1)
+            for ny in range(y_lo, y_hi + 1):
+                for nx in range(x_lo, x_hi + 1):
+                    if ink[ny, nx] and not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+        bw = max_x - min_x + 1
+        bh = max_y - min_y + 1
+        mask = np.zeros((bh, bw), dtype=bool)
+        for py, px in zip(pts_y, pts_x, strict=True):
+            mask[py - min_y, px - min_x] = True
+        comps.append((min_x, min_y, max_x, max_y, mask))
+    return comps
+
+
 def detect_hairpins_in_system(
     crop: StaffCrop,
     *,
     expected_measures: int | None = None,
     page_img_cache: dict[str, Image.Image] | None = None,
 ) -> list[AboveStaffAnnotation]:
-    """Detecta reguladores `<` (crescendo) y `>` (diminuendo) encima de cada compás del sistema."""
+    """Detecta reguladores `<` (crescendo) y `>` (diminuendo) encima de cada compás del sistema.
+
+    Usa componentes 2D conectados para aislar cada cuña (`<` / `>`) de las plicas inferiores y
+    del texto superior (las letras son muchos componentes pequeños, nunca una cuña continua).
+    """
     if crop.page_image_path is None or not crop.page_image_path.is_file() or len(crop.measure_bounds_x) < 2:
         return []
 
@@ -73,84 +125,64 @@ def detect_hairpins_in_system(
     if band_y1 - band_y0 < 10:
         return []
 
+    sx0 = max(0, int(bounds[0]))
+    sx1 = min(w, int(bounds[-1]))
+    if sx1 - sx0 < int(ls * 4.5):
+        return []
+
+    patch = np.asarray(img.crop((sx0, band_y0, sx1, band_y1))) < 175
+    if not np.any(patch):
+        return []
+
     out: list[AboveStaffAnnotation] = []
-    for m_idx in range(n_measures):
-        x0 = max(0, min(w - 1, int(bounds[m_idx]) + 6))
-        x1 = max(x0 + 1, min(w, int(bounds[m_idx + 1]) - 6))
-        cell_w = x1 - x0
-        if cell_w < int(ls * 4.5):
+    seen_measures: set[int] = set()
+    for cx0, _cy0, cx1, _cy1, mask in _connected_components_mask(patch):
+        bh, bw = mask.shape
+        if bw < int(ls * 4.5):
+            continue
+        if bh < max(5, int(ls * 0.45)) or bh > int(ls * 2.4):
+            continue
+        # Una cuña `<` o `>` es hueca por dentro y muy fina
+        bbox_ink = float(mask.mean())
+        if bbox_ink > 0.34 or bbox_ink < 0.03:
             continue
 
-        patch = np.asarray(img.crop((x0, band_y0, x1, band_y1))) < 175
-        if not np.any(patch):
-            continue
-
-        # Buscar un segmento horizontal continuo largo (sin huecos > 4 px)
-        col_has = patch.any(axis=0)
-        best_span = (0, 0)
-        cur_start: int | None = None
-        gap = 0
-        for cx, has in enumerate(col_has):
-            if has:
-                if cur_start is None:
-                    cur_start = cx
-                gap = 0
-            elif cur_start is not None:
-                gap += 1
-                if gap > 5:
-                    end_c = cx - gap + 1
-                    if end_c - cur_start > best_span[1] - best_span[0]:
-                        best_span = (cur_start, end_c)
-                    cur_start = None
-                    gap = 0
-        if cur_start is not None:
-            end_c = len(col_has) - gap
-            if end_c - cur_start > best_span[1] - best_span[0]:
-                best_span = (cur_start, end_c)
-
-        sx0, sx1 = best_span
-        span_w = sx1 - sx0
-        if span_w < max(int(ls * 4.0), int(cell_w * 0.34)):
-            continue
-
-        sub = patch[:, sx0:sx1]
-        ys_all = np.where(sub.any(axis=1))[0]
-        if len(ys_all) == 0:
-            continue
-        total_h = int(ys_all[-1] - ys_all[0] + 1)
-        if total_h < max(5, int(ls * 0.45)) or total_h > int(ls * 2.4):
-            continue
-
-        # Un regulador `<` / `>` es hueco por dentro: la densidad media de tinta del rectángulo es baja
-        bbox_ink = float(sub[ys_all[0] : ys_all[-1] + 1, :].mean())
-        if bbox_ink > 0.38 or bbox_ink < 0.03:
-            continue
-
-        # Medir apertura vertical (y_max - y_min) en el cuarto izquierdo vs cuarto derecho
-        q = max(4, span_w // 4)
-        left_ys = np.where(sub[:, :q].any(axis=1))[0]
-        right_ys = np.where(sub[:, -q:].any(axis=1))[0]
+        # Comparar apertura vertical en el extremo izquierdo (20%) vs derecho (20%)
+        q = max(4, bw // 5)
+        left_ys = np.where(mask[:, :q].any(axis=1))[0]
+        right_ys = np.where(mask[:, -q:].any(axis=1))[0]
         if len(left_ys) == 0 or len(right_ys) == 0:
             continue
         left_h = float(left_ys[-1] - left_ys[0] + 1)
         right_h = float(right_ys[-1] - right_ys[0] + 1)
 
+        kind: str | None = None
         if right_h >= left_h * 1.65 and right_h >= ls * 0.55:
-            out.append(
-                AboveStaffAnnotation(
-                    measure_index=m_idx,
-                    kind="crescendo",
-                    x_rel=round(sx0 / float(cell_w), 3),
-                )
-            )
+            kind = "crescendo"
         elif left_h >= right_h * 1.65 and left_h >= ls * 0.55:
-            out.append(
-                AboveStaffAnnotation(
-                    measure_index=m_idx,
-                    kind="diminuendo",
-                    x_rel=round(sx0 / float(cell_w), 3),
-                )
+            kind = "diminuendo"
+        if kind is None:
+            continue
+
+        abs_cx = sx0 + (cx0 + cx1) / 2.0
+        m_idx = n_measures - 1
+        for idx in range(n_measures):
+            if abs_cx < bounds[idx + 1]:
+                m_idx = idx
+                break
+        if m_idx in seen_measures:
+            continue
+        seen_measures.add(m_idx)
+        cell_w = max(1.0, float(bounds[m_idx + 1] - bounds[m_idx]))
+        x_rel = max(0.0, min(1.0, (sx0 + cx0 - bounds[m_idx]) / cell_w))
+        out.append(
+            AboveStaffAnnotation(
+                measure_index=m_idx,
+                kind=kind,
+                x_rel=round(x_rel, 3),
             )
+        )
+    out.sort(key=lambda a: (a.measure_index, a.x_rel))
     return out
 
 
@@ -173,15 +205,17 @@ def extract_above_staff_expressions(
 
     ls = max(5.0, float(crop.line_spacing or 12.0))
     y_top = crop.page_y_top if crop.page_y_top > 0 else crop.staff_y_top
-    band_y0 = max(0, round(y_top - ls * 4.5))
+    # En sistemas >= 1 ampliamos la franja hasta 6.5*ls para captar bloques de 2 líneas
+    # como "3rd time / molto rit." o "Più mosso" sin tocar el sistema anterior.
+    top_mult = 4.2 if crop.system_index == 0 else 6.5
+    band_y0 = max(0, round(y_top - ls * top_mult))
     band_y1 = max(band_y0 + 1, round(y_top - ls * 0.45))
     if band_y1 - band_y0 < 14:
         return []
 
     raw_items: list[tuple[int, float, str]] = []
     if pdf_words:
-        # Agrupar palabras vectoriales de la franja superior por compás
-        by_m: dict[int, list[tuple[float, str]]] = {}
+        by_m: dict[int, list[tuple[float, float, str]]] = {}
         for wx0, wy0, wx1, wy1, word in pdf_words:
             yc = (wy0 + wy1) / 2.0
             if yc < band_y0 or yc > band_y1:
@@ -194,10 +228,10 @@ def extract_above_staff_expressions(
                 if xm < bounds[idx + 1]:
                     m_idx = idx
                     break
-            by_m.setdefault(m_idx, []).append((xm, word.strip()))
+            by_m.setdefault(m_idx, []).append((xm, yc, word.strip()))
         for m_idx, wlist in by_m.items():
-            wlist.sort(key=lambda t: t[0])
-            phrase = " ".join(t[1] for t in wlist if t[1]).strip()
+            wlist.sort(key=lambda t: (round(t[1] / max(ls * 1.2, 1.0)), t[0]))
+            phrase = " ".join(t[2] for t in wlist if t[2]).strip()
             if phrase and _MUSICAL_EXPR_RE.search(phrase):
                 cell_w = max(1.0, float(bounds[m_idx + 1] - bounds[m_idx]))
                 xr = max(0.0, min(1.0, (wlist[0][0] - bounds[m_idx]) / cell_w))
@@ -211,36 +245,70 @@ def extract_above_staff_expressions(
             if page_img_cache is not None:
                 page_img_cache[cache_key] = img
         w, _h = img.size
-        sx0 = max(0, int(bounds[0]) - 10)
-        sx1 = min(w, int(bounds[-1]) + 10)
+        sx0 = max(0, int(bounds[0]) - 20)
+        sx1 = min(w, int(bounds[-1]) + 20)
         if sx1 - sx0 < 24:
             return []
-        strip = img.crop((sx0, band_y0, sx1, band_y1))
-        if float((np.asarray(strip) < 180).mean()) < 0.002:
+        strip_full = img.crop((sx0, band_y0, sx1, band_y1))
+        if float((np.asarray(strip_full) < 180).mean()) < 0.0015:
             return []
         ocr = _get_ocr()
-        res, _ = ocr(np.asarray(strip.convert("RGB")), use_cls=False)
-        by_m_ocr: dict[int, list[tuple[float, str]]] = {}
-        for box, text, score in res or []:
-            if float(score) < min_score or not text:
-                continue
-            txt = str(text).strip()
-            if not _MUSICAL_EXPR_RE.search(txt):
-                continue
-            xs = [float(pt[0]) + sx0 for pt in box]
-            xm = sum(xs) / len(xs)
+        # Dividir franjas anchas en 2 mitades solapadas con margen blanco vertical para que
+        # RapidOCR (DBNet) detecte texto pequeño en los bordes izquierdo y derecho.
+        chunks: list[tuple[int, int]] = []
+        if sx1 - sx0 > 1200:
+            mid = (sx0 + sx1) // 2
+            chunks = [(sx0, min(sx1, mid + 140)), (max(sx0, mid - 140), sx1)]
+        else:
+            chunks = [(sx0, sx1)]
+
+        detected: list[tuple[float, float, str]] = []  # (xm, ym, txt)
+        pad_y = 30
+        for cx0, cx1 in chunks:
+            sub_img = img.crop((cx0, band_y0, cx1, band_y1))
+            padded = Image.new("L", (sub_img.width, sub_img.height + 2 * pad_y), 255)
+            padded.paste(sub_img, (0, pad_y))
+            res, _ = ocr(np.asarray(padded.convert("RGB")), use_cls=False)
+            for box, text, score in res or []:
+                if float(score) < min_score or not text:
+                    continue
+                txt = str(text).strip()
+                if not _MUSICAL_EXPR_RE.search(txt):
+                    continue
+                xs = [float(pt[0]) + cx0 for pt in box]
+                ys = [float(pt[1]) - pad_y + band_y0 for pt in box]
+                xm = sum(xs) / len(xs)
+                ym = sum(ys) / len(ys)
+                # Deduplicar detecciones en la zona de solape
+                if any(abs(xm - ox) < ls * 2.5 and abs(ym - oy) < ls * 1.5 for ox, oy, _ in detected):
+                    continue
+                detected.append((xm, ym, txt))
+
+        by_m_ocr: dict[int, list[tuple[float, float, str]]] = {}
+        for xm, ym, txt in detected:
             m_idx = n_measures - 1
             for idx in range(n_measures):
                 if xm < bounds[idx + 1]:
                     m_idx = idx
                     break
-            by_m_ocr.setdefault(m_idx, []).append((xm, txt))
+            by_m_ocr.setdefault(m_idx, []).append((xm, ym, txt))
+
         for m_idx, items in by_m_ocr.items():
+            # Agrupar por columna horizontal (p. ej. "3rd time" + "molto rit." a la izquierda
+            # y "3rd time" + "Fine" a la derecha dentro del mismo compás)
             items.sort(key=lambda t: t[0])
-            phrase = " ".join(t[1] for t in items).strip()
+            col_groups: list[list[tuple[float, float, str]]] = []
+            for item in items:
+                if col_groups and abs(item[0] - col_groups[-1][-1][0]) < ls * 5.0:
+                    col_groups[-1].append(item)
+                else:
+                    col_groups.append([item])
             cell_w = max(1.0, float(bounds[m_idx + 1] - bounds[m_idx]))
-            xr = max(0.0, min(1.0, (items[0][0] - bounds[m_idx]) / cell_w))
-            raw_items.append((m_idx, xr, phrase))
+            for grp in col_groups:
+                grp.sort(key=lambda t: (t[1], t[0]))
+                phrase = " ".join(t[2] for t in grp).strip()
+                xr = max(0.0, min(1.0, (grp[0][0] - bounds[m_idx]) / cell_w))
+                raw_items.append((m_idx, xr, phrase))
 
     return [
         AboveStaffAnnotation(measure_index=m_idx, kind="text", text=txt, x_rel=xr)
