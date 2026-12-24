@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from music21 import clef, converter, key, layout, meter, note, stream, tempo
+from music21 import clef, converter, key, layout, meter, note, spanner, stream, tempo
 
 from osap_omr.above_staff import (
     attach_above_staff_annotations,
@@ -76,13 +76,48 @@ class AssemblySummary:
     musical_rules: MusicalRuleReport | None = None
 
 
-def _extract_measures_from_xml(xml_path: Path) -> list[stream.Measure]:
-    """Extrae los compases de la primera (y única) parte de un MusicXML de pentagrama individual."""
+@dataclass
+class _SlurSpec:
+    """Referencia portátil de un `spanner.Slur` por (id de Measure original, índice de nota)."""
+
+    endpoints: list[tuple[int, int]]  # [(id(orig_measure), note_idx_in_measure), ...]
+    placement: str | None = None
+
+
+def _extract_measures_and_slurs_from_xml(
+    xml_path: Path,
+) -> tuple[list[stream.Measure], list[_SlurSpec]]:
+    """Extrae los compases y las ligaduras de expresión (`Slur`) de un MusicXML de pentagrama."""
     parsed = converter.parse(str(xml_path), forceSource=True)
     parts = list(parsed.parts) if hasattr(parsed, "parts") else [parsed]
     if not parts:
-        return []
-    return list(parts[0].getElementsByClass(stream.Measure))
+        return [], []
+    part0 = parts[0]
+    measures = list(part0.getElementsByClass(stream.Measure))
+
+    # Mapear cada Note/Chord original a (id(measure), idx_en_measure)
+    note_loc: dict[int, tuple[int, int]] = {}
+    for m in measures:
+        mid = id(m)
+        for n_idx, el in enumerate(m.recurse().notes):
+            note_loc[id(el)] = (mid, n_idx)
+
+    slurs: list[_SlurSpec] = []
+    for sp in part0.recurse().getElementsByClass(spanner.Slur):
+        endpoints: list[tuple[int, int]] = []
+        for el in sp.getSpannedElements():
+            loc = note_loc.get(id(el))
+            if loc is not None:
+                endpoints.append(loc)
+        if len(endpoints) >= 2:
+            slurs.append(_SlurSpec(endpoints=endpoints, placement=getattr(sp, "placement", None)))
+    return measures, slurs
+
+
+def _extract_measures_from_xml(xml_path: Path) -> list[stream.Measure]:
+    """Extrae los compases de la primera (y única) parte de un MusicXML de pentagrama individual."""
+    measures, _slurs = _extract_measures_and_slurs_from_xml(xml_path)
+    return measures
 
 
 def _slot_mapping(staff_count: int, max_staves: int) -> list[int]:
@@ -585,12 +620,18 @@ def assemble_score(
     if max_staves == 0:
         raise ValueError("No hay pentagramas procesados para ensamblar.")
 
-    # Pre-cargar compases de todos los sistemas para calcular consensos globales antes de montar
+    # Pre-cargar compases y ligaduras (Slur) de todos los sistemas antes de montar
     system_payloads: list[tuple[list[StaffOmrResult], list[int], list[list[stream.Measure]]]] = []
-    for sys_key in ordered_keys:
+    slurs_by_staff_key: dict[tuple[int, int], list[_SlurSpec]] = {}
+    for sys_idx_load, sys_key in enumerate(ordered_keys):
         sys_items = grouped[sys_key]
-        raw_measures = [_extract_measures_from_xml(item.xml_path) for item in sys_items]
+        raw_measures: list[list[stream.Measure]] = []
         slots = _slot_mapping(len(sys_items), max_staves)
+        for item, slot in zip(sys_items, slots, strict=True):
+            ms, sls = _extract_measures_and_slurs_from_xml(item.xml_path)
+            raw_measures.append(ms)
+            if sls:
+                slurs_by_staff_key[(sys_idx_load, slot)] = sls
         system_payloads.append((sys_items, slots, raw_measures))
 
     if key_override:
@@ -737,6 +778,7 @@ def assemble_score(
                 shown_measures_by_part.setdefault(slot, set()).add(current_measure_no)
                 was_hidden[slot] = False
             sys_built_measures: list[stream.Measure] = []
+            orig_mid_to_built: dict[int, stream.Measure] = {}
             aligned_ms = (
                 _align_measures_to_system_cells(entry[1], n_measures, entry[0].crop)
                 if entry is not None
@@ -745,7 +787,9 @@ def assemble_score(
             for m_offset in range(n_measures):
                 m_num = current_measure_no + m_offset
                 if entry is not None and m_offset in aligned_ms:
-                    m_copy = deepcopy(aligned_ms[m_offset])
+                    orig_m = aligned_ms[m_offset]
+                    m_copy = deepcopy(orig_m)
+                    orig_mid_to_built[id(orig_m)] = m_copy
                     m_copy.number = m_num
                     if m_offset == 0:
                         # Limpiar claves/armaduras/compases redundantes emitidos por homr al inicio del sistema
@@ -820,6 +864,22 @@ def assemble_score(
 
             for m_built in sys_built_measures:
                 parts[slot].append(m_built)
+
+            # Reconstruir ligaduras de expresión (Slur) del pentagrama sobre las notas clonadas
+            for sl_spec in slurs_by_staff_key.get((sys_idx, slot), ()):
+                mapped_notes = []
+                for orig_mid, n_idx in sl_spec.endpoints:
+                    built_m = orig_mid_to_built.get(orig_mid)
+                    if built_m is None:
+                        continue
+                    built_notes = list(built_m.recurse().notes)
+                    if 0 <= n_idx < len(built_notes):
+                        mapped_notes.append(built_notes[n_idx])
+                if len(mapped_notes) >= 2:
+                    new_slur = spanner.Slur(mapped_notes)
+                    if sl_spec.placement:
+                        new_slur.placement = sl_spec.placement
+                    parts[slot].insert(0, new_slur)
 
             # Registrar coordenadas visuales exactas de cada compás real para comparación óptica
             if (

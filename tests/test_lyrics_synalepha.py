@@ -621,3 +621,45 @@ def test_spatial_assign_does_not_bunch_intra_word_syllables_onto_first_note() ->
     assert attached_r == 2
     assert [n.lyrics[0].text for n in m_right.notes] == ["pres", "ence."]
     assert audits_r[0].incidences == []
+
+
+def test_assemble_score_preserves_slurs_and_ties(tmp_path: Path) -> None:
+    """Las ligaduras de expresión (<slur>) y de prolongación (<tie>) del OMR deben conservarse en el MusicXML final."""
+    from xml.etree import ElementTree as ET
+
+    from music21 import meter, spanner, tie
+
+    from osap_omr.assembler import StaffOmrResult, assemble_score
+
+    sc = stream.Score()
+    p = stream.Part(id="P1")
+    m1 = stream.Measure(number=1)
+    m1.insert(0, meter.TimeSignature("2/4"))
+    n1 = note.Note("B4", quarterLength=0.5)
+    n2 = note.Note("G4", quarterLength=0.5)
+    n3 = note.Note("A4", quarterLength=1.0)
+    n3.tie = tie.Tie("start")
+    m1.append([n1, n2, n3])
+    m2 = stream.Measure(number=2)
+    n4 = note.Note("A4", quarterLength=2.0)
+    n4.tie = tie.Tie("stop")
+    m2.append(n4)
+    p.append([m1, m2])
+    p.insert(0, spanner.Slur([n1, n2]))
+    sc.insert(0, p)
+
+    in_xml = tmp_path / "staff_slur.musicxml"
+    sc.write("musicxml", fp=str(in_xml))
+    out_xml = tmp_path / "assembled_slur.musicxml"
+
+    assemble_score(
+        [StaffOmrResult(page_number=1, system_index=0, staff_index=0, xml_path=in_xml, crop=None)],
+        out_xml,
+        title="Slur Test",
+        extract_lyrics=False,
+    )
+    root = ET.parse(out_xml).getroot()
+    slurs = root.findall(".//notations/slur")
+    ties = root.findall(".//tie")
+    assert [s.attrib.get("type") for s in slurs] == ["start", "stop"]
+    assert [t.attrib.get("type") for t in ties] == ["start", "stop"]
