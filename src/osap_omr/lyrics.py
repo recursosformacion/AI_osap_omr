@@ -1044,21 +1044,37 @@ def detect_measure_notehead_xs(
     return [round((left_skip + px) / float(cell_w), 4) for px in picked]
 
 
+def _is_word_boundary_synalepha(prev_tok: LyricToken, curr_tok: LyricToken) -> bool:
+    """True si `prev_tok` termina palabra en vocal y `curr_tok` empieza por vocal."""
+    return prev_tok.syllabic in ("single", "end") and bool(
+        _VOWEL_END_RE.search(prev_tok.text) and _VOWEL_START_RE.search(curr_tok.text)
+    )
+
+
 def _spatial_assign_tokens_to_notes(
     v_tokens: list[LyricToken],
     note_xs: list[float],
 ) -> dict[int, list[LyricToken]]:
     """Asigna cada sílaba a la cabeza de nota real más próxima en X manteniendo orden monótono.
 
-    Permite que una misma nota reciba 2+ sílabas cuando forman sinalefa vocálica entre palabras
-    (p. ej. ``tre`` + ``al``) o cuando hay más sílabas que notas restantes en el compás.
-    Evita apelotonar sílabas distintas (p. ej. ``glo-`` + ``ria.``) bajo una misma nota cuando
-    existe una nota libre a continuación esperando su sílaba.
+    Reglas musicales:
+    - Permite que una nota reciba 2+ sílabas cuando forman sinalefa vocálica entre palabras
+      (p. ej. ``tre`` + ``al``) o cuando hay más sílabas que notas restantes en el compás.
+    - Reserva a la derecha las notas necesarias para las sílabas no-sinaléficas restantes
+      (evitando que la primera sílaba salte a la última nota y apelotone las siguientes) y
+      avanza a la siguiente nota libre cuando la sílaba actual no forma sinalefa con la anterior.
     """
     m = len(note_xs)
     n = len(v_tokens)
     if not v_tokens or m == 0:
         return {}
+
+    # Número mínimo de notas necesarias desde cada índice i (contando sinalefas reales como compartibles)
+    min_slots_from = [1] * n
+    for i in range(n - 2, -1, -1):
+        shareable = _is_word_boundary_synalepha(v_tokens[i], v_tokens[i + 1])
+        min_slots_from[i] = min_slots_from[i + 1] + (0 if shareable else 1)
+
     buckets: dict[int, list[LyricToken]] = {}
     last_j = 0
     for i, tok in enumerate(v_tokens):
@@ -1066,14 +1082,13 @@ def _spatial_assign_tokens_to_notes(
         min_j = last_j
         if last_j in buckets and last_j + 1 < m:
             prev_tok = buckets[last_j][-1]
-            is_word_boundary_synalepha = (
-                prev_tok.syllabic in ("single", "end")
-                and bool(_VOWEL_END_RE.search(prev_tok.text) and _VOWEL_START_RE.search(tok.text))
-            )
+            is_syn = _is_word_boundary_synalepha(prev_tok, tok)
             must_squeeze = rem_tokens > (m - last_j)
-            if not is_word_boundary_synalepha and not must_squeeze:
+            if not is_syn and not must_squeeze:
                 min_j = last_j + 1
-        best_j = min(range(min_j, m), key=lambda j: abs(tok.x_rel - note_xs[j]))
+        # Reservar notas suficientes a la derecha para las sílabas no-sinaléficas que faltan
+        max_j = max(min_j, m - min_slots_from[i])
+        best_j = min(range(min_j, max_j + 1), key=lambda j: abs(tok.x_rel - note_xs[j]))
         buckets.setdefault(best_j, []).append(tok)
         last_j = best_j
     return buckets

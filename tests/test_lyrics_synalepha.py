@@ -603,3 +603,21 @@ def test_spatial_assign_does_not_bunch_intra_word_syllables_onto_first_note() ->
     assert [n.lyrics[0].text for n in m.notes] == ["glo", "ria."]
     assert audits[0].elisions_detected == 0
     assert audits[0].incidences == []
+
+    # Caso simétrico: ambas sílabas desplazadas hacia la nota 1 (derecha) -> tampoco debe apelotonar en nota 1
+    m_right = stream.Measure(number=18)
+    m_right.append(note.Note("G4", quarterLength=1.0))
+    m_right.append(note.Note("F4", quarterLength=1.0))
+    audits_r: list[LyricVerseAudit] = []
+    attached_r = attach_lyrics_to_measures(
+        [m_right],
+        [
+            LyricToken(text="pres", x_rel=0.62, syllabic="begin", verse=2),
+            LyricToken(text="ence.", x_rel=0.84, syllabic="end", verse=2),
+        ],
+        real_note_xs=[0.20, 0.72],
+        audit_out=audits_r,
+    )
+    assert attached_r == 2
+    assert [n.lyrics[0].text for n in m_right.notes] == ["pres", "ence."]
+    assert audits_r[0].incidences == []
