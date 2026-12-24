@@ -571,15 +571,33 @@ def extract_lyrics_by_measure(
         if float((np.asarray(m_crop) < 185).mean()) < 0.002:
             continue
         m_res, _ = ocr(np.asarray(m_crop))
+        # Si sigue faltando algún verso (p. ej. sílaba corta de 2 letras como "rè" en c.6),
+        # reescalar 2.5x con margen blanco para que DBNet no la omita.
+        eff_scale = 1.0
+        eff_pad = 0
+        eff_min_score = min_score
+        if not m_res or len(m_res) < len(all_verses):
+            up_crop = m_crop.resize(
+                (max(1, round(m_crop.width * 2.5)), max(1, round(m_crop.height * 2.5))),
+                Image.Resampling.LANCZOS,
+            )
+            padded_crop = Image.new("L", (up_crop.width + 80, up_crop.height + 80), 255)
+            padded_crop.paste(up_crop, (40, 40))
+            m_res_up, _ = ocr(np.asarray(padded_crop))
+            if m_res_up and (not m_res or len(m_res_up) > len(m_res)):
+                m_res = m_res_up
+                eff_scale = 2.5
+                eff_pad = 40
+                eff_min_score = min(min_score, 0.45)
         if not m_res:
             continue
         cell_w = max(1.0, float(bounds[m_idx + 1] - bounds[m_idx]))
         added = False
         for box, text, score in m_res:
-            if float(score) < min_score or not text or _is_non_lyric(str(text)):
+            if float(score) < eff_min_score or not text or _is_non_lyric(str(text)):
                 continue
-            xs = [float(pt[0]) + (mx0 - bounds[m_idx]) for pt in box]
-            ys = [float(pt[1]) for pt in box]
+            xs = [(float(pt[0]) - eff_pad) / eff_scale + (mx0 - bounds[m_idx]) for pt in box]
+            ys = [(float(pt[1]) - eff_pad) / eff_scale for pt in box]
             yc = sum(ys) / len(ys)
             bx0 = max(0.0, min(xs))
             bx1 = min(cell_w, max(xs))

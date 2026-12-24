@@ -103,7 +103,7 @@ class JobState:
         }
 
 
-_CACHE_VERSION = "v10"
+_CACHE_VERSION = "v11"
 
 
 def _is_supported_image_bytes(data: bytes) -> bool:

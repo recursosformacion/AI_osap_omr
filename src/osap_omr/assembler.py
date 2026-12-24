@@ -395,12 +395,19 @@ def _postprocess_musicxml_layout(
     # 5. Garantizar placement="above" en direcciones de tempo, texto y reguladores (< / >)
     # para que Verovio los dibuje encima del pentagrama y no sobre la letra.
     for dir_el in root.findall(".//direction"):
+        wedge_el = dir_el.find(".//wedge")
         if "placement" not in dir_el.attrib and (
             dir_el.find(".//metronome") is not None
             or dir_el.find(".//words") is not None
-            or dir_el.find(".//wedge") is not None
+            or wedge_el is not None
         ):
             dir_el.attrib["placement"] = "above"
+        if (
+            wedge_el is not None
+            and "spread" not in wedge_el.attrib
+            and wedge_el.attrib.get("type") in ("diminuendo", "stop")
+        ):
+            wedge_el.attrib["spread"] = "15"
 
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="unicode")
