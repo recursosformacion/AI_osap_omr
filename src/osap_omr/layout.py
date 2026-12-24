@@ -110,6 +110,64 @@ def detect_system_measure_bounds(gray: np.ndarray, sys_band: SystemBand) -> list
             if len(cand) >= 2:
                 inner = cand
                 break
+    elif len(staves) == 1:
+        # Sistema de 1 solo pentagrama (monodía / voz solista): distinguir barras de compás
+        # de plicas de notas comprobando cobertura exacta y_top..y_bottom, sin sobresalir
+        # fuera del pentagrama y con aire limpio (sin cabeza de nota) a ambos lados.
+        st = staves[0]
+        h_img, w_img = ink.shape
+        staff_strip = ink[st.y_top : st.y_bottom + 1, x_left : x_right + 1]
+        if staff_strip.size > 0:
+            strong = staff_strip.mean(axis=0) >= 0.90
+            raw_xs: list[int] = []
+            in_r = False
+            st0 = 0
+            for i, fl in enumerate(strong):
+                if fl and not in_r:
+                    in_r, st0 = True, i
+                elif not fl and in_r:
+                    in_r = False
+                    if (i - st0) <= 10:
+                        raw_xs.append(x_left + (st0 + i - 1) // 2)
+            if in_r and (len(strong) - st0) <= 10:
+                raw_xs.append(x_left + (st0 + len(strong) - 1) // 2)
+
+            # Filas interlineales (descartando las 5 líneas horizontales del pentagrama)
+            non_line_rows = staff_strip.mean(axis=1) < 0.45
+            y_ab0 = max(0, st.y_top - max(4, round(ls * 0.9)))
+            y_ab1 = max(0, st.y_top - max(2, round(ls * 0.25)))
+            y_bl0 = min(h_img, st.y_bottom + max(2, round(ls * 0.25)))
+            y_bl1 = min(h_img, st.y_bottom + max(4, round(ls * 0.9)))
+            side_w = max(4, round(ls * 0.85))
+
+            bar_xs: list[int] = []
+            for cx in raw_xs:
+                if cx <= x_left + ls * 4.0 or cx >= x_right - ls * 3.0:
+                    continue
+                x_c0, x_c1 = max(0, cx - 1), min(w_img, cx + 2)
+                above_ink = float(ink[y_ab0:y_ab1, x_c0:x_c1].mean()) if y_ab1 > y_ab0 else 0.0
+                below_ink = float(ink[y_bl0:y_bl1, x_c0:x_c1].mean()) if y_bl1 > y_bl0 else 0.0
+                if above_ink >= 0.45 or below_ink >= 0.45:
+                    continue
+                if np.any(non_line_rows):
+                    lx0, lx1 = max(0, cx - side_w), max(0, cx - 3)
+                    rx0, rx1 = min(w_img, cx + 4), min(w_img, cx + side_w + 1)
+                    l_band = ink[st.y_top : st.y_bottom + 1, lx0:lx1][non_line_rows, :]
+                    r_band = ink[st.y_top : st.y_bottom + 1, rx0:rx1][non_line_rows, :]
+                    l_ink = float(l_band.mean()) if l_band.size > 0 else 0.0
+                    r_ink = float(r_band.mean()) if r_band.size > 0 else 0.0
+                    if l_ink >= 0.14 or r_ink >= 0.14:
+                        continue
+                bar_xs.append(cx)
+
+            merged_1: list[int] = []
+            for x in bar_xs:
+                if not merged_1 or (x - merged_1[-1]) > ls * 2.5:
+                    merged_1.append(x)
+                else:
+                    merged_1[-1] = x
+            if merged_1:
+                inner = merged_1
 
     # Si la primera barra está muy pegada al borde izquierdo (< 12% del ancho), es barra de repetición inicial (|:)
     min_first_bar = x_left + int((x_right - x_left) * 0.12)

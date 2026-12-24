@@ -47,6 +47,7 @@ def build_confidence_map(
     visual_verification: dict[str, Any] | None = None,
     optical_auto_repairs: dict[str, Any] | None = None,
     repeat_repairs: dict[str, Any] | None = None,
+    lyrics_audit: dict[str, Any] | None = None,
     classical_counterpoint: bool = False,
 ) -> dict[str, Any]:
     """Construye el mapa de confianza 🟢/🟡/🔴 por `(parte, compás)` en 3 ejes."""
@@ -112,6 +113,22 @@ def build_confidence_map(
             # Hallazgo armónico global (p. ej. "Coro / Armonía"): marcar en la parte 1 para navegación
             harm_issues.setdefault((1, f_meas), []).append((f_sev, f_msg))
 
+    # 3b. Indexar incidencias de alineación de letra por (part_index, measure)
+    lyric_issues: dict[tuple[int, int], list[tuple[str, str]]] = {}
+    if isinstance(lyrics_audit, dict):
+        for bp in lyrics_audit.get("by_part") or []:
+            p_i = int(bp.get("part_index", 0) or 0)
+            for m_ent in bp.get("measures") or []:
+                m_n = int(m_ent.get("measure", 0) or 0)
+                v_n = int(m_ent.get("verse", 1) or 1)
+                for inc in m_ent.get("incidences") or []:
+                    unc = str(inc.get("uncertainty") or "medium")
+                    sev = "yellow" if unc in ("medium", "high") else "green"
+                    if sev != "green" and p_i > 0 and m_n > 0:
+                        lyric_issues.setdefault((p_i, m_n), []).append(
+                            (sev, f"Letra v{v_n}: {inc.get('detail') or inc.get('text')}")
+                        )
+
     measures_out: list[dict[str, Any]] = []
     parts_summary: list[dict[str, Any]] = []
     counts = {"green": 0, "yellow": 0, "red": 0, "total": 0}
@@ -151,10 +168,13 @@ def build_confidence_map(
                 rhy_lv = _worst_level(rhy_lv, sev)
                 reasons.append(msg)
 
-            # Eje armónico/melódico
+            # Eje armónico/melódico (incluyendo incidencias de alineación de letra)
             h_list = harm_issues.get(k, [])
             harm_lv = "green"
             for sev, msg in h_list:
+                harm_lv = _worst_level(harm_lv, sev)
+                reasons.append(msg)
+            for sev, msg in lyric_issues.get(k, []):
                 harm_lv = _worst_level(harm_lv, sev)
                 reasons.append(msg)
 
@@ -255,6 +275,26 @@ def build_confidence_map(
         {"check": "Compases pendientes de revisión", "status": pend_status, "summary": pend_text},
         {"check": "Pasajes repetidos y auto-reparación", "status": "ok", "summary": auto_text},
     ]
+
+    if isinstance(lyrics_audit, dict):
+        ltot = lyrics_audit.get("totals") or {}
+        l_entries = int(ltot.get("entries", 0) or 0)
+        if l_entries > 0:
+            l_att = int(ltot.get("attached_syllables", 0) or 0)
+            l_el = int(ltot.get("elisions_detected", 0) or 0)
+            l_inc = int(ltot.get("incidences_count", 0) or 0)
+            l_hi = int(ltot.get("high_uncertainty_count", 0) or 0)
+            l_sp = int(ltot.get("spatial_aligned", 0) or 0)
+            sp_pct = round(100.0 * l_sp / max(1, l_entries))
+            l_status = "ok" if l_inc == 0 else ("fail" if l_hi > 0 else "warn")
+            l_summary = (
+                f"Superada ({l_att} sílabas · {l_el} elisiones · {sp_pct}% espacial)"
+                if l_inc == 0
+                else f"{l_att} sílabas · {l_el} elisiones · {l_inc} aviso(s) ({l_hi} incertidumbre alta)"
+            )
+            quality_report.append(
+                {"check": "Calidad de letra y elisiones", "status": l_status, "summary": l_summary}
+            )
 
     return {
         "parts": parts_summary,

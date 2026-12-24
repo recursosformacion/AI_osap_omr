@@ -1050,16 +1050,30 @@ def _spatial_assign_tokens_to_notes(
 ) -> dict[int, list[LyricToken]]:
     """Asigna cada sílaba a la cabeza de nota real más próxima en X manteniendo orden monótono.
 
-    Permite que una misma nota reciba 2+ sílabas (sinalefa bajo la misma nota en el PDF) y que
-    otras notas queden vacías (melismas) sin desplazar el resto del compás.
+    Permite que una misma nota reciba 2+ sílabas cuando forman sinalefa vocálica entre palabras
+    (p. ej. ``tre`` + ``al``) o cuando hay más sílabas que notas restantes en el compás.
+    Evita apelotonar sílabas distintas (p. ej. ``glo-`` + ``ria.``) bajo una misma nota cuando
+    existe una nota libre a continuación esperando su sílaba.
     """
     m = len(note_xs)
+    n = len(v_tokens)
     if not v_tokens or m == 0:
         return {}
     buckets: dict[int, list[LyricToken]] = {}
     last_j = 0
-    for tok in v_tokens:
-        best_j = min(range(last_j, m), key=lambda j: abs(tok.x_rel - note_xs[j]))
+    for i, tok in enumerate(v_tokens):
+        rem_tokens = n - i
+        min_j = last_j
+        if last_j in buckets and last_j + 1 < m:
+            prev_tok = buckets[last_j][-1]
+            is_word_boundary_synalepha = (
+                prev_tok.syllabic in ("single", "end")
+                and bool(_VOWEL_END_RE.search(prev_tok.text) and _VOWEL_START_RE.search(tok.text))
+            )
+            must_squeeze = rem_tokens > (m - last_j)
+            if not is_word_boundary_synalepha and not must_squeeze:
+                min_j = last_j + 1
+        best_j = min(range(min_j, m), key=lambda j: abs(tok.x_rel - note_xs[j]))
         buckets.setdefault(best_j, []).append(tok)
         last_j = best_j
     return buckets

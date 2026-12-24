@@ -1017,12 +1017,14 @@ def create_app(work_root: Path | None = None) -> FastAPI:
             vis_data = summary_src.get("visual_verification") if isinstance(summary_src.get("visual_verification"), dict) else None
             opt_rep_data = summary_src.get("optical_auto_repairs") if isinstance(summary_src.get("optical_auto_repairs"), dict) else None
             rep_rep_data = summary_src.get("repeat_repairs") if isinstance(summary_src.get("repeat_repairs"), dict) else None
+            lyr_audit_data = summary_src.get("lyrics_audit") if isinstance(summary_src.get("lyrics_audit"), dict) else None
         try:
             return build_confidence_map(
                 Path(state.musicxml_path),
                 visual_verification=vis_data,
                 optical_auto_repairs=opt_rep_data,
                 repeat_repairs=rep_rep_data,
+                lyrics_audit=lyr_audit_data,
                 classical_counterpoint=classical_counterpoint,
             )
         except Exception as exc:

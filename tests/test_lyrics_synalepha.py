@@ -539,3 +539,67 @@ def test_e2e_scanned_jpg_to_pdf_to_musicxml_with_ocr_elisions(tmp_path: Path) ->
     # Debe haber extraído letras vía OCR y al menos una elisión en el MusicXML final
     assert len(root.findall(".//lyric")) >= 3
     assert len(root.findall(".//lyric/elision")) >= 1
+
+
+def test_single_staff_barline_detection_ignores_note_stems(tmp_path: Path) -> None:
+    """En sistemas de 1 solo pentagrama (monodía), detecta barras de compás reales sin confundirlas con plicas."""
+    import numpy as np
+    import pymupdf
+
+    from osap_omr.layout import crop_staff_images, detect_staves, group_staves_into_systems
+    from osap_omr.preprocess import prepare_pdf_pages
+
+    pdf_path = tmp_path / "monody.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=220)
+    x_left, x_bar1, x_bar2, x_right = 60.0, 260.0, 420.0, 540.0
+    for y in (80.0, 86.0, 92.0, 98.0, 104.0):
+        page.draw_line((x_left, y), (x_right, y), color=(0, 0, 0), width=0.8)
+    # Barras de compás reales (asimétricas: 200 pt, 160 pt, 120 pt)
+    for bx in (x_left, x_bar1, x_bar2, x_right):
+        page.draw_line((bx, 80.0), (bx, 104.0), color=(0, 0, 0), width=1.4)
+    # Notas con plicas largas dentro de los compases (NO deben detectarse como barras)
+    for nx in (130.0, 195.0, 310.0, 365.0, 470.0):
+        page.draw_oval(pymupdf.Rect(nx - 3.5, 92.0, nx + 3.5, 98.0), color=(0, 0, 0), fill=(0, 0, 0))
+        page.draw_line((nx + 3.2, 68.0), (nx + 3.2, 95.0), color=(0, 0, 0), width=1.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    pages = prepare_pdf_pages(pdf_path, tmp_path / "m_pages", dpi=300)
+    arr = np.asarray(Image.open(pages[0].image_path).convert("L"))
+    staves = detect_staves(arr)
+    assert len(staves) == 1
+    systems = group_staves_into_systems(arr, staves)
+    crops = crop_staff_images(pages[0].image_path, systems, tmp_path / "m_crops", 1)
+    bounds = crops[0].measure_bounds_x
+    # 3 compases -> 4 límites [start_x, bar1, bar2, end_x]
+    assert len(bounds) == 4, f"Expected 4 bounds for 3 measures, got {bounds}"
+    scale = 300.0 / 72.0
+    assert abs(bounds[1] - x_bar1 * scale) < 12
+    assert abs(bounds[2] - x_bar2 * scale) < 12
+
+
+def test_spatial_assign_does_not_bunch_intra_word_syllables_onto_first_note() -> None:
+    """Regresión real (Cançó a la Verge c.18): 'glo-' + 'ria.' con 2 notas debe ir 1 por nota, nunca apelotonarse."""
+    from osap_omr.lyrics import LyricVerseAudit
+
+    m = stream.Measure(number=18)
+    m.append(note.Note("G4", quarterLength=1.0))
+    m.append(note.Note("F4", quarterLength=1.0))
+
+    # Aunque 'ria.' esté ligeramente más cerca en X de la nota 0 que de la nota 1,
+    # hay una nota libre y 'glo-' es 'begin' (guion intra-palabra), no sinalefa entre palabras.
+    audits: list[LyricVerseAudit] = []
+    attached = attach_lyrics_to_measures(
+        [m],
+        [
+            LyricToken(text="glo", x_rel=0.20, syllabic="begin", verse=1),
+            LyricToken(text="ria.", x_rel=0.45, syllabic="end", verse=1),
+        ],
+        real_note_xs=[0.22, 0.80],
+        audit_out=audits,
+    )
+    assert attached == 2
+    assert [n.lyrics[0].text for n in m.notes] == ["glo", "ria."]
+    assert audits[0].elisions_detected == 0
+    assert audits[0].incidences == []
