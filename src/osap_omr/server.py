@@ -27,7 +27,7 @@ from typing import Annotated, Any
 import numpy as np
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
-from PIL import Image
+from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,51 @@ class JobState:
 
 
 _CACHE_VERSION = "v7"
+
+
+def _is_supported_image_bytes(data: bytes) -> bool:
+    """Detecta cabeceras mágicas de JPEG, PNG, WebP o TIFF."""
+    if len(data) < 12:
+        return False
+    if data[:3] == b"\xff\xd8\xff":
+        return True
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    return data[:4] in (b"II*\x00", b"MM\x00*")
+
+
+def normalize_score_input_to_pdf(data: bytes, filename: str) -> tuple[bytes, str]:
+    """Valida un PDF o convierte una imagen (JPG/PNG/WebP/TIFF) a un PDF de 1 página en memoria."""
+    if not data:
+        raise ValueError("El archivo recibido está vacío.")
+    safe_name = Path(filename or "score.pdf").name
+    if data[:5].startswith(b"%PDF-"):
+        if not safe_name.lower().endswith(".pdf"):
+            safe_name += ".pdf"
+        return data, safe_name
+    if not _is_supported_image_bytes(data):
+        raise ValueError("El archivo debe ser un PDF o una imagen JPG/PNG/WebP/TIFF válida.")
+    try:
+        with Image.open(io.BytesIO(data)) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img
+            buf = io.BytesIO()
+            rgb.save(buf, format="PDF", resolution=300.0)
+            pdf_bytes = buf.getvalue()
+    except Exception as exc:
+        raise ValueError(f"No se pudo decodificar la imagen recibida: {exc}") from exc
+    stem = Path(safe_name).stem or "score"
+    return pdf_bytes, f"{stem}.pdf"
 
 
 def _compute_cache_key(
@@ -552,6 +597,7 @@ class OmrJobManager:
             "detected_time_signatures": asm.detected_time_signatures,
             "detected_clefs": asm.detected_clefs,
             "lyrics_attached": asm.lyrics_attached,
+            "lyrics_audit": asm.lyrics_audit,
             "rhythm_accuracy_pct": report.rhythm_accuracy_pct,
             "total_notes": report.total_notes,
             "issues_count": len(report.issues),
@@ -609,12 +655,14 @@ def create_app(work_root: Path | None = None) -> FastAPI:
         force_reconvert: Annotated[bool, Form()] = False,
     ) -> dict[str, Any]:
         data = await file.read()
-        if not data:
-            raise HTTPException(status_code=422, detail="Fichero PDF vacío")
+        try:
+            pdf_bytes, norm_name = normalize_score_input_to_pdf(data, file.filename or "score.pdf")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         pages_clean = (pages or "").strip() or None
         state = manager.submit(
-            data,
-            file.filename or "score.pdf",
+            pdf_bytes,
+            norm_name,
             pages_spec=pages_clean,
             bars_per_system=bars_per_system,
             extract_lyrics=extract_lyrics,

@@ -64,3 +64,38 @@ def test_http_jobs_and_arrange_endpoints(tmp_path: Path) -> None:
     assert r_arr.headers["X-Arrange-Preset"] == "string_quartet"
     assert r_arr.headers["X-Arrange-Parts"] == "4"
     assert b"<score-partwise" in r_arr.content
+
+
+def test_http_jobs_accepts_jpg_and_png_and_rejects_invalid(tmp_path: Path) -> None:
+    import io
+
+    from PIL import Image
+
+    app = create_app(work_root=tmp_path / "jobs_img")
+    client = TestClient(app)
+
+    img = Image.new("RGB", (200, 120), (255, 255, 255))
+    jpg_buf = io.BytesIO()
+    img.save(jpg_buf, format="JPEG")
+    png_buf = io.BytesIO()
+    img.convert("RGBA").save(png_buf, format="PNG")
+
+    with patch("osap_omr.server.OmrJobManager._process_job", return_value=None):
+        r_jpg = client.post(
+            "/v1/jobs",
+            files={"file": ("foto.jpg", jpg_buf.getvalue(), "image/jpeg")},
+        )
+        r_png = client.post(
+            "/v1/jobs",
+            files={"file": ("captura.png", png_buf.getvalue(), "image/png")},
+        )
+        r_bad = client.post(
+            "/v1/jobs",
+            files={"file": ("malo.txt", b"no soy pdf ni imagen", "text/plain")},
+        )
+
+    assert r_jpg.status_code == 202, r_jpg.text
+    assert r_jpg.json()["filename"] == "foto.pdf"
+    assert r_png.status_code == 202, r_png.text
+    assert r_png.json()["filename"] == "captura.pdf"
+    assert r_bad.status_code == 422

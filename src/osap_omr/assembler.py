@@ -15,6 +15,7 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from xml.etree import ElementTree as ET
 
 from music21 import clef, converter, key, layout, meter, note, stream, tempo
@@ -27,8 +28,10 @@ from osap_omr.above_staff import (
 from osap_omr.layout import StaffCrop
 from osap_omr.lyrics import (
     LyricToken,
+    LyricVerseAudit,
     _fit_bounds_to_measures,
     attach_lyrics_by_measure,
+    build_lyrics_audit_report,
     extract_lyrics_batch,
     extract_pdf_page_words,
 )
@@ -68,6 +71,7 @@ class AssemblySummary:
     detected_time_signatures: list[str] = field(default_factory=list)
     detected_clefs: dict[str, str] = field(default_factory=dict)
     lyrics_attached: int = 0
+    lyrics_audit: dict[str, Any] | None = None
     measure_refs: list[MeasureVisualRef] = field(default_factory=list)
     musical_rules: MusicalRuleReport | None = None
 
@@ -628,6 +632,7 @@ def assemble_score(
     last_ts: meter.TimeSignature = meter.TimeSignature("4/4")
     seen_ts: list[str] = []
     lyrics_attached = 0
+    lyrics_audit_by_part: dict[tuple[int, str], list[LyricVerseAudit]] = {}
     measure_refs: list[MeasureVisualRef] = []
     bars_since_break = 0
     hidden_measures_by_part: dict[int, set[int]] = {}
@@ -782,8 +787,13 @@ def assemble_score(
                 tokens_by_m = lyrics_by_key.get((sys_idx, slot))
                 if tokens_by_m:
                     src_crop = entry[0].crop if entry is not None else None
+                    part_key = (slot + 1, _part_label(slot, max_staves, satb_a_cappella=satb_a_cappella))
+                    part_audit_list = lyrics_audit_by_part.setdefault(part_key, [])
                     lyrics_attached += attach_lyrics_by_measure(
-                        sys_built_measures, tokens_by_m, crop=src_crop
+                        sys_built_measures,
+                        tokens_by_m,
+                        crop=src_crop,
+                        audit_out=part_audit_list,
                     )
 
             # Detectar reguladores (< / >) y expresiones sobre el pentagrama (Fine, molto rit., Più mosso…)
@@ -895,6 +905,7 @@ def assemble_score(
         detected_time_signatures=seen_ts or [last_ts.ratioString],
         detected_clefs=clefs_readable,
         lyrics_attached=lyrics_attached,
+        lyrics_audit=build_lyrics_audit_report(lyrics_audit_by_part) if extract_lyrics else None,
         measure_refs=measure_refs,
         musical_rules=rules_report,
     )

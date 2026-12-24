@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import numpy as np
@@ -747,11 +747,97 @@ def _combine_syllabic(first: str, second: str) -> str:
     return "middle"
 
 
-def _merge_synalepha_tokens(tokens: list[LyricToken], target_count: int) -> list[LyricToken]:
+@dataclass
+class LyricIncidence:
+    """Incidencia registrada durante la alineación de letra (sin inventar elisiones)."""
+
+    kind: str  # fallback_non_synalepha_merge | fallback_synalepha_merge | spatial_non_synalepha_merge
+    uncertainty: str  # high | medium | low
+    text: str
+    detail: str
+
+
+@dataclass
+class LyricVerseAudit:
+    """Métricas de calidad de letra para una voz, compás y verso."""
+
+    measure_number: int
+    verse: int
+    alignment_mode: str  # "spatial" | "fallback"
+    notes_count: int
+    recognized_syllables: int
+    attached_syllables: int
+    elisions_detected: int
+    melismas_count: int
+    incidences: list[LyricIncidence] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "measure": self.measure_number,
+            "verse": self.verse,
+            "alignment_mode": self.alignment_mode,
+            "notes_count": self.notes_count,
+            "recognized_syllables": self.recognized_syllables,
+            "attached_syllables": self.attached_syllables,
+            "elisions_detected": self.elisions_detected,
+            "melismas_count": self.melismas_count,
+            "incidences": [asdict(inc) for inc in self.incidences],
+        }
+
+
+def build_lyrics_audit_report(
+    entries_by_part: dict[tuple[int, str], list[LyricVerseAudit]],
+) -> dict[str, Any]:
+    """Construye el informe estructurado de calidad de letra por voz, compás y verso."""
+    totals = {
+        "entries": 0,
+        "recognized_syllables": 0,
+        "attached_syllables": 0,
+        "elisions_detected": 0,
+        "melismas_count": 0,
+        "spatial_aligned": 0,
+        "fallback_aligned": 0,
+        "incidences_count": 0,
+        "high_uncertainty_count": 0,
+    }
+    by_part: list[dict[str, Any]] = []
+    for (part_index, part_name), items in sorted(entries_by_part.items()):
+        if not items:
+            continue
+        sorted_items = sorted(items, key=lambda x: (x.measure_number, x.verse))
+        part_dict = {
+            "part_index": part_index,
+            "part_name": part_name,
+            "measures": [it.to_dict() for it in sorted_items],
+        }
+        by_part.append(part_dict)
+        for it in sorted_items:
+            totals["entries"] += 1
+            totals["recognized_syllables"] += it.recognized_syllables
+            totals["attached_syllables"] += it.attached_syllables
+            totals["elisions_detected"] += it.elisions_detected
+            totals["melismas_count"] += it.melismas_count
+            if it.alignment_mode == "spatial":
+                totals["spatial_aligned"] += 1
+            else:
+                totals["fallback_aligned"] += 1
+            totals["incidences_count"] += len(it.incidences)
+            totals["high_uncertainty_count"] += sum(
+                1 for inc in it.incidences if inc.uncertainty == "high"
+            )
+    return {"totals": totals, "by_part": by_part}
+
+
+def _merge_synalepha_tokens(
+    tokens: list[LyricToken],
+    target_count: int,
+    *,
+    incidences: list[LyricIncidence] | None = None,
+) -> list[LyricToken]:
     """Reduce `len(tokens)` hasta `target_count` fusionando sinalefas (vocal+vocal) y pares más próximos.
 
-    Evita truncar y perder sílabas al final del compás cuando dos sílabas comparten una misma nota
-    (ej. ``Vos-tre‿al-ta‿o-lo`` en 4 corcheas).
+    Si tiene que fusionar dos sílabas que NO forman sinalefa vocálica, las une con espacio (nunca
+    con `_`, por lo que no se emite `<elision>`) y registra una incidencia de incertidumbre alta.
     """
     if target_count <= 0:
         return []
@@ -779,9 +865,34 @@ def _merge_synalepha_tokens(tokens: list[LyricToken], target_count: int) -> list
         b = merged[best_idx + 1]
         is_synalepha = bool(_VOWEL_END_RE.search(a.text) and _VOWEL_START_RE.search(b.text))
         sep = "_" if is_synalepha else " "
+        combined_text = f"{a.text}{sep}{b.text}"
+        if incidences is not None:
+            if is_synalepha:
+                incidences.append(
+                    LyricIncidence(
+                        kind="fallback_synalepha_merge",
+                        uncertainty="medium",
+                        text=combined_text,
+                        detail=(
+                            f"Sinalefa inferida por alineación alternativa sin confirmación espacial ({a.text} + {b.text})."
+                        ),
+                    )
+                )
+            else:
+                incidences.append(
+                    LyricIncidence(
+                        kind="fallback_non_synalepha_merge",
+                        uncertainty="high",
+                        text=combined_text,
+                        detail=(
+                            f"Fusión forzada en alineación alternativa sin sinalefa vocálica ({a.text} + {b.text}); "
+                            "conservada con espacio y NO marcada como <elision>."
+                        ),
+                    )
+                )
         merged[best_idx : best_idx + 2] = [
             LyricToken(
-                text=f"{a.text}{sep}{b.text}",
+                text=combined_text,
                 x_rel=(a.x_rel + b.x_rel) / 2.0,
                 syllabic=_combine_syllabic(a.syllabic, b.syllabic),
                 verse=a.verse,
@@ -790,7 +901,11 @@ def _merge_synalepha_tokens(tokens: list[LyricToken], target_count: int) -> list
     return merged
 
 
-def _join_token_group(group: list[LyricToken]) -> LyricToken:
+def _join_token_group(
+    group: list[LyricToken],
+    *,
+    incidences: list[LyricIncidence] | None = None,
+) -> LyricToken:
     """Fusiona varias sílabas que caen bajo la misma cabeza de nota del PDF."""
     if len(group) == 1:
         return group[0]
@@ -798,8 +913,21 @@ def _join_token_group(group: list[LyricToken]) -> LyricToken:
     for nxt in group[1:]:
         is_synalepha = bool(_VOWEL_END_RE.search(acc.text) and _VOWEL_START_RE.search(nxt.text))
         sep = "_" if is_synalepha else " "
+        combined_text = f"{acc.text}{sep}{nxt.text}"
+        if not is_synalepha and incidences is not None:
+            incidences.append(
+                LyricIncidence(
+                    kind="spatial_non_synalepha_merge",
+                    uncertainty="medium",
+                    text=combined_text,
+                    detail=(
+                        f"Sílabas agrupadas bajo la misma nota en el PDF sin sinalefa vocálica "
+                        f"({acc.text} + {nxt.text}); conservada con espacio sin <elision>."
+                    ),
+                )
+            )
         acc = LyricToken(
-            text=f"{acc.text}{sep}{nxt.text}",
+            text=combined_text,
             x_rel=(acc.x_rel + nxt.x_rel) / 2.0,
             syllabic=_combine_syllabic(acc.syllabic, nxt.syllabic),
             verse=acc.verse,
@@ -943,6 +1071,7 @@ def attach_lyrics_to_measures(
     *,
     left_margin: float = 0.08,
     real_note_xs: list[float] | None = None,
+    audit_out: list[LyricVerseAudit] | None = None,
 ) -> int:
     """Inyecta los `LyricToken` como `<lyric>` de `music21` en las notas cantables de los compases."""
     if not tokens or not measures:
@@ -957,20 +1086,27 @@ def attach_lyrics_to_measures(
     for tok in tokens:
         by_verse.setdefault(tok.verse, []).append(tok)
 
+    measure_num = int(measures[0].number or 0)
     attached = 0
     for verse, v_tokens in sorted(by_verse.items()):
         v_tokens.sort(key=lambda t: t.x_rel)
+        incidences: list[LyricIncidence] = []
+        assigned_indices: set[int] = set()
+        elisions_detected = 0
+        verse_attached = 0
         if use_spatial:
             buckets = _spatial_assign_tokens_to_notes(v_tokens, note_xs)
             for note_idx, group in sorted(buckets.items()):
-                merged_tok = _join_token_group(group)
+                merged_tok = _join_token_group(group, incidences=incidences)
                 target_note = singable[note_idx][1]
                 lyr = note.Lyric(text=merged_tok.text, number=verse, syllabic=merged_tok.syllabic)
                 target_note.lyrics.append(lyr)
-                attached += 1
+                assigned_indices.add(note_idx)
+                elisions_detected += merged_tok.text.count("_") + merged_tok.text.count("‿")
+                verse_attached += 1
         else:
             effective = (
-                _merge_synalepha_tokens(v_tokens, len(singable))
+                _merge_synalepha_tokens(v_tokens, len(singable), incidences=incidences)
                 if len(v_tokens) > len(singable)
                 else v_tokens
             )
@@ -979,7 +1115,28 @@ def attach_lyrics_to_measures(
                 target_note = singable[note_idx][1]
                 lyr = note.Lyric(text=tok.text, number=verse, syllabic=tok.syllabic)
                 target_note.lyrics.append(lyr)
-                attached += 1
+                assigned_indices.add(note_idx)
+                elisions_detected += tok.text.count("_") + tok.text.count("‿")
+                verse_attached += 1
+        attached += verse_attached
+        if audit_out is not None:
+            first_idx = min(assigned_indices) if assigned_indices else len(singable)
+            melismas = sum(
+                1 for idx in range(len(singable)) if idx > first_idx and idx not in assigned_indices
+            )
+            audit_out.append(
+                LyricVerseAudit(
+                    measure_number=measure_num,
+                    verse=verse,
+                    alignment_mode="spatial" if use_spatial else "fallback",
+                    notes_count=len(singable),
+                    recognized_syllables=len(v_tokens),
+                    attached_syllables=verse_attached,
+                    elisions_detected=elisions_detected,
+                    melismas_count=melismas,
+                    incidences=incidences,
+                )
+            )
     return attached
 
 
@@ -988,6 +1145,7 @@ def attach_lyrics_by_measure(
     tokens_by_measure: dict[int, list[LyricToken]],
     *,
     crop: StaffCrop | None = None,
+    audit_out: list[LyricVerseAudit] | None = None,
 ) -> int:
     """Alinea las sílabas de cada compás usando las posiciones X reales del PDF cuando existen."""
     attached = 0
@@ -1009,6 +1167,6 @@ def attach_lyrics_by_measure(
                         first_lyric_x_rel=first_x,
                     )
             attached += attach_lyrics_to_measures(
-                [m], tokens, left_margin=0.02, real_note_xs=real_xs
+                [m], tokens, left_margin=0.02, real_note_xs=real_xs, audit_out=audit_out
             )
     return attached
