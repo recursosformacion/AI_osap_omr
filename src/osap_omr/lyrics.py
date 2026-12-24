@@ -218,10 +218,119 @@ def _split_box_into_syllables(text: str, x0: float, x1: float, band_width: float
     return tokens
 
 
+_VOWEL_CHARS = frozenset("aeiouáéíóúàèìòùâêîôûäëïöüAEIOUÁÉÍÓÚÀÈÌÒÙÂÊÎÔÛÄËÏÖÜ")
+
+
+def _detect_printed_elision_arc_x(
+    strip_arr: np.ndarray,
+    x0: int,
+    x1: int,
+    yc: float,
+    next_verse_yc: float | None = None,
+) -> float | None:
+    """Detecta un arco de elisión `‿` aislado justo debajo de la línea base de una sílaba.
+
+    Solo devuelve la posición X absoluta del centro del arco si existe una componente oscura
+    horizontal cóncava (`10..34 px` × `2..9 px`) completamente separada por filas blancas tanto
+    de las letras superiores (evitando descendentes g/j/p/q/y) como de la estrofa inferior.
+    """
+    sh, sw = strip_arr.shape[:2]
+    ax0 = max(0, x0 - 4)
+    ax1 = min(sw, x1 + 4)
+    if ax1 - ax0 < 12:
+        return None
+    y_start = max(0, int(yc + 10))
+    y_end = min(sh, int(yc + 28))
+    if next_verse_yc is not None:
+        y_end = min(y_end, int(next_verse_yc - 15))
+    if y_end - y_start < 5:
+        return None
+
+    patch = strip_arr[y_start:y_end, ax0:ax1] < 175
+    row_has = patch.any(axis=1)
+    # Buscar una banda de filas consecutivas con tinta rodeada por filas blancas arriba y abajo
+    runs: list[tuple[int, int]] = []
+    r0: int | None = None
+    for ry, has in enumerate(row_has):
+        if has and r0 is None:
+            r0 = ry
+        elif not has and r0 is not None:
+            runs.append((r0, ry))
+            r0 = None
+    if r0 is not None:
+        runs.append((r0, len(row_has)))
+
+    for r_start, r_stop in runs:
+        # Debe tener al menos 1 fila blanca encima (separa de la letra/descendente)
+        if r_start == 0:
+            continue
+        rh = r_stop - r_start
+        if not (2 <= rh <= 9):
+            continue
+        sub = patch[r_start:r_stop, :]
+        col_has = sub.any(axis=0)
+        # Agrupar columnas conexas dentro de esta banda aislada
+        c_runs: list[tuple[int, int]] = []
+        c0: int | None = None
+        for cx, has in enumerate(col_has):
+            if has and c0 is None:
+                c0 = cx
+            elif not has and c0 is not None:
+                c_runs.append((c0, cx))
+                c0 = None
+        if c0 is not None:
+            c_runs.append((c0, len(col_has)))
+        for c_start, c_stop in c_runs:
+            cw = c_stop - c_start
+            if not (10 <= cw <= 34) or cw < rh * 1.8:
+                continue
+            blob = sub[:, c_start:c_stop]
+            # Comprobar forma de arco `‿`: la fila superior tiene menos densidad central o dos puntas,
+            # o el ancho se estrecha hacia abajo (no un bloque sólido rectangular)
+            top_row = blob[0, :]
+            bot_row = blob[-1, :]
+            top_w = int(top_row.sum())
+            bot_w = int(bot_row.sum())
+            mid_top_clear = not bool(top_row[cw // 3 : max(cw // 3 + 1, (2 * cw) // 3)].all())
+            if mid_top_clear or bot_w <= top_w + 2:
+                return float(ax0 + (c_start + c_stop) / 2.0)
+    return None
+
+
+def _split_token_by_elision_arc(
+    tok: LyricToken,
+    strip_arr: np.ndarray,
+    x0_abs: float,
+    x1_abs: float,
+    yc: float,
+    next_verse_yc: float | None = None,
+) -> bool:
+    """Si una palabra pegada por OCR (ej. `'tao'`) tiene un arco `‿` impreso debajo, inserta `'_'`."""
+    txt = tok.text
+    if len(txt) < 3 or "_" in txt or "‿" in txt:
+        return False
+    # Encontrar transiciones vocal -> vocal candidatas dentro del texto
+    vowel_splits = [
+        i for i in range(1, len(txt)) if txt[i - 1] in _VOWEL_CHARS and txt[i] in _VOWEL_CHARS
+    ]
+    if not vowel_splits:
+        return False
+    arc_x = _detect_printed_elision_arc_x(
+        strip_arr, int(x0_abs), int(x1_abs), yc, next_verse_yc=next_verse_yc
+    )
+    if arc_x is None:
+        return False
+    span = max(1.0, x1_abs - x0_abs)
+    arc_rel = max(0.0, min(1.0, (arc_x - x0_abs) / span))
+    best_split = min(vowel_splits, key=lambda idx: abs((idx / len(txt)) - arc_rel))
+    tok.text = f"{txt[:best_split]}_{txt[best_split:]}"
+    return True
+
+
 def _assign_verses_by_y(
     boxes: list[tuple[int, float, float, float, float, str]],
     line_gap: float,
-) -> list[tuple[int, int, float, float, float, str]]:
+) -> list[tuple[int, int, float, float, float, float, str]]:
     """Agrupa cajas `(m_idx, bx0, bx1, cell_w, y_center, text)` en estrofas consistentes (1, 2, ...)."""
     if not boxes:
         return []
@@ -236,13 +345,13 @@ def _assign_verses_by_y(
     # Soportar hasta 4 estrofas/líneas (p. ej. 2 estrofas bilingües catalán+inglés)
     line_centers = [sum(c) / len(c) for c in clusters[:4]]
 
-    assigned: list[tuple[int, int, float, float, float, str]] = []
+    assigned: list[tuple[int, int, float, float, float, float, str]] = []
     for m_idx, bx0, bx1, cell_w, yc, text in boxes:
         verse = min(range(len(line_centers)), key=lambda i: abs(yc - line_centers[i])) + 1
         # Ignorar si está muy lejos del centro de su estrofa (> line_gap)
         if abs(yc - line_centers[verse - 1]) > line_gap * 1.1:
             continue
-        assigned.append((m_idx, verse, bx0, bx1, cell_w, text))
+        assigned.append((m_idx, verse, bx0, bx1, cell_w, yc, text))
     return assigned
 
 
@@ -315,7 +424,7 @@ def extract_lyrics_by_measure(
             line_gap = max(14.0, crop.line_spacing * 1.15)
             assigned = _assign_verses_by_y(raw_boxes, line_gap)
             by_measure: dict[int, list[LyricToken]] = {}
-            for m_idx, verse, bx0, bx1, cell_w, text in assigned:
+            for m_idx, verse, bx0, bx1, cell_w, _yc, text in assigned:
                 for tok in _split_box_into_syllables(text, bx0, bx1, cell_w):
                     tok.verse = verse
                     by_measure.setdefault(m_idx, []).append(tok)
@@ -446,7 +555,7 @@ def extract_lyrics_by_measure(
     # puede omitir al escanear una franja ancha de varios compases.
     present_verses_by_m: dict[int, set[int]] = {}
     all_verses: set[int] = set()
-    for m_idx, verse, _bx0, _bx1, _cw, _txt in assigned:
+    for m_idx, verse, _bx0, _bx1, _cw, _yc, _txt in assigned:
         present_verses_by_m.setdefault(m_idx, set()).add(verse)
         all_verses.add(verse)
 
@@ -489,61 +598,101 @@ def extract_lyrics_by_measure(
             assigned = _assign_verses_by_y(raw_boxes, line_gap)
 
     by_measure = {}
-    for m_idx, verse, bx0, bx1, cell_w, text in assigned:
-        for tok in _split_box_into_syllables(text, bx0, bx1, cell_w):
+    tok_geom: dict[int, tuple[float, float, float]] = {}  # id(tok) -> (yc, abs_x0, abs_x1)
+    for m_idx, verse, bx0, bx1, cell_w, yc, text in assigned:
+        m_x0 = float(bounds[m_idx])
+        sub_toks = _split_box_into_syllables(text, bx0, bx1, cell_w)
+        n_sub = max(1, len(sub_toks))
+        span_box = max(1.0, bx1 - bx0)
+        for s_i, tok in enumerate(sub_toks):
             tok.verse = verse
+            if n_sub == 1:
+                tx0, tx1 = m_x0 + bx0, m_x0 + bx1
+            else:
+                tx0 = m_x0 + bx0 + (s_i / n_sub) * span_box
+                tx1 = m_x0 + bx0 + ((s_i + 1) / n_sub) * span_box
+            tok_geom[id(tok)] = (yc, tx0, tx1)
             by_measure.setdefault(m_idx, []).append(tok)
 
     for tokens in by_measure.values():
         tokens.sort(key=lambda t: (t.verse, t.x_rel))
 
-    # Coherencia de guiones entre sílabas consecutivas del mismo verso en el sistema:
-    # 1) Si el siguiente token empieza con guion ("middle"/"end") y el anterior era "single", promover a "begin"
-    #    (p. ej. "d'al" en compás 3 seguido de "-ba-da," en compás 4).
-    # 2) Si entre dos tokens consecutivos hay un guion impreso real en los píxeles del PDF (banda media),
-    #    enlazarlos con begin/middle/end sin inventar nada.
+    # Coherencia óptica con el PDF original:
+    # 0) Si una sílaba pegada por OCR (ej. 'tao' de 'tâ‿o') tiene un arco de elisión `‿` impreso
+    #    justo debajo de su línea base, restaurar la elisión ('ta_o').
+    # 1) Coherencia de guiones entre compases adyacentes cuando uno ya fue leído por OCR.
+    # 2) Detección óptica de guion impreso real en la banda vertical EXACTA de cada verso
+    #    (nunca invadiendo la estrofa inferior).
     strip_arr = np.asarray(img.crop((0, y0, w, y1)))
+    sh = strip_arr.shape[0]
     verses_present = sorted({t.verse for toks in by_measure.values() for t in toks})
+    verse_y_avg: dict[int, float] = {}
     for v_num in verses_present:
+        v_ys = [
+            tok_geom[id(t)][0]
+            for toks in by_measure.values()
+            for t in toks
+            if t.verse == v_num and id(t) in tok_geom
+        ]
+        if v_ys:
+            verse_y_avg[v_num] = sum(v_ys) / len(v_ys)
+
+    for v_idx, v_num in enumerate(verses_present):
+        next_v_yc = (
+            verse_y_avg.get(verses_present[v_idx + 1]) if v_idx + 1 < len(verses_present) else None
+        )
         seq: list[tuple[int, LyricToken, float]] = []
         for m_idx in sorted(by_measure):
             m_x0 = float(bounds[m_idx])
             m_w = max(1.0, float(bounds[m_idx + 1] - bounds[m_idx]))
             for tok in by_measure[m_idx]:
                 if tok.verse == v_num:
+                    geom = tok_geom.get(id(tok))
+                    if geom is not None:
+                        _split_token_by_elision_arc(
+                            tok, strip_arr, geom[1], geom[2], geom[0], next_verse_yc=next_v_yc
+                        )
                     seq.append((m_idx, tok, m_x0 + tok.x_rel * m_w))
         for i in range(len(seq) - 1):
             _m1, t1, x1_abs = seq[i]
             _m2, t2, x2_abs = seq[i + 1]
-            # Caso 1: guion ya leído en t2 pero faltaba en t1 (solo si t2 realmente tiene guion inicial
-            # y hay tinta de guion o están en compases adyacentes, evitando unir palabras como "te" + "cla")
+            # Caso 1: guion ya leído en t2 pero faltaba en t1 (solo entre compases adyacentes)
             if t2.syllabic in ("middle", "end") and t1.syllabic == "single" and _m2 > _m1:
                 t1.syllabic = "begin"
                 continue
             if t1.syllabic in ("begin", "middle") and t2.syllabic == "single" and _m2 > _m1:
                 t2.syllabic = "end"
                 continue
-            # Caso 2: comprobar si hay un guion impreso real en el hueco entre t1 y t2
+            # Caso 2: comprobar si hay un guion impreso real en el hueco entre t1 y t2 en su línea exacta
             if t1.syllabic in ("single", "end") and t2.syllabic in ("single", "begin"):
                 if t1.text.endswith((".", ",", ";", ":", "!", "?")):
                     continue
-                gx0 = int(x1_abs + max(14.0, len(t1.text) * 6.5))
-                gx1 = int(x2_abs - max(14.0, len(t2.text) * 6.5))
+                g1 = tok_geom.get(id(t1))
+                g2 = tok_geom.get(id(t2))
+                if g1 is not None and g2 is not None:
+                    yc_mid = (g1[0] + g2[0]) / 2.0
+                    gx0 = int(g1[2] + 4)
+                    gx1 = int(g2[1] - 4)
+                else:
+                    yc_mid = verse_y_avg.get(v_num, sh * 0.5)
+                    gx0 = int(x1_abs + max(14.0, len(t1.text) * 6.5))
+                    gx1 = int(x2_abs - max(14.0, len(t2.text) * 6.5))
                 if gx1 > gx0 + 6 and (gx1 - gx0) < 220:
-                    # Buscar banda vertical del verso (mitad superior para v1, inferior para v2)
-                    sh = strip_arr.shape[0]
-                    if len(verses_present) >= 2:
-                        band_y0 = int(sh * (0.12 if v_num == 1 else 0.55))
-                        band_y1 = int(sh * (0.48 if v_num == 1 else 0.88))
-                    else:
-                        band_y0 = int(sh * 0.25)
-                        band_y1 = int(sh * 0.75)
+                    band_y0 = max(0, int(yc_mid - 11))
+                    band_y1 = min(sh, int(yc_mid + 11))
+                    if next_v_yc is not None:
+                        band_y1 = min(band_y1, int(next_v_yc - 16))
                     if band_y1 > band_y0 + 4:
                         patch = strip_arr[band_y0:band_y1, max(0, gx0) : min(w, gx1)] < 175
                         ink_px = int(patch.sum())
                         col_w = int(patch.any(axis=0).sum())
                         row_h = int(patch.any(axis=1).sum())
-                        if 8 <= ink_px <= 90 and 5 <= col_w <= 22 and 1 <= row_h <= 8:
+                        if (
+                            6 <= ink_px <= 90
+                            and 5 <= col_w <= 24
+                            and 1 <= row_h <= 7
+                            and col_w >= row_h * 1.8
+                        ):
                             t1.syllabic = "middle" if t1.syllabic == "end" else "begin"
                             t2.syllabic = "middle" if t2.syllabic == "begin" else "end"
 

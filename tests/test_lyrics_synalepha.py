@@ -663,3 +663,28 @@ def test_assemble_score_preserves_slurs_and_ties(tmp_path: Path) -> None:
     ties = root.findall(".//tie")
     assert [s.attrib.get("type") for s in slurs] == ["start", "stop"]
     assert [t.attrib.get("type") for t in ties] == ["start", "stop"]
+
+
+def test_split_token_by_printed_elision_arc_restores_ta_o_without_false_positives() -> None:
+    """Si hay un arco `‿` impreso bajo 'tao', se restaura 'ta_o'; si no hay arco, no se toca."""
+    import numpy as np
+
+    from osap_omr.lyrics import _split_token_by_elision_arc
+
+    # Strip blanco de 120×100 px, línea 1 centrada en y=50 (base en y=60)
+    strip = np.full((100, 120), 255, dtype=np.uint8)
+    # Dibujar arco `‿` aislado en y=66..69, x=42..60 (forma cóncava hacia arriba)
+    strip[66, 42:46] = 0
+    strip[66, 56:60] = 0
+    strip[67, 44:58] = 0
+    strip[68, 46:56] = 0
+
+    tok_with_arc = LyricToken(text="tao", x_rel=0.5, syllabic="middle", verse=1)
+    assert _split_token_by_elision_arc(tok_with_arc, strip, 30.0, 75.0, 50.0, next_verse_yc=92.0)
+    assert tok_with_arc.text == "ta_o"
+
+    # Palabra con par vocálico pero SIN arco impreso debajo -> no se divide
+    strip_clean = np.full((100, 120), 255, dtype=np.uint8)
+    tok_no_arc = LyricToken(text="pau", x_rel=0.5, syllabic="single", verse=1)
+    assert not _split_token_by_elision_arc(tok_no_arc, strip_clean, 30.0, 75.0, 50.0, next_verse_yc=92.0)
+    assert tok_no_arc.text == "pau"
