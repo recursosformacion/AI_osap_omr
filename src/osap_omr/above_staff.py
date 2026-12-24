@@ -329,17 +329,23 @@ def attach_above_staff_annotations(
             continue
         m = measures[ann.measure_index]
         if ann.kind == "text" and ann.text:
-            # Si es cambio de tempo conocido (p. ej. Più mosso), insertar TextExpression arriba
+            # Calcular el offset real dentro del compás a partir de ann.x_rel (p. ej. "3rd time molto rit."
+            # en el tiempo 1 y "3rd time Fine" en el tiempo 2 sobre el calderón)
+            notes_in_m = list(m.notesAndRests)
+            ins_offset = 0.0
+            if notes_in_m and ann.x_rel > 0.35:
+                idx_n = min(len(notes_in_m) - 1, max(0, round(ann.x_rel * len(notes_in_m) - 0.5)))
+                ins_offset = float(notes_in_m[idx_n].offset)
             te = expressions.TextExpression(ann.text)
             te.placement = "above"
             te.style.fontStyle = "italic"
-            m.insert(0.0, te)
+            m.insert(ins_offset, te)
             # Si menciona "più mosso" o "a tempo", añadir también marca metronómica opcional
             low = ann.text.lower()
             if "più mosso" in low or "piu mosso" in low:
                 mm = tempo.MetronomeMark(text=None, number=72.0)
                 mm.placement = "above"
-                m.insert(0.0, mm)
+                m.insert(ins_offset, mm)
             count += 1
         elif ann.kind in ("crescendo", "diminuendo") and part is not None:
             notes_in_m = list(m.notesAndRests)

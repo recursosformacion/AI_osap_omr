@@ -392,11 +392,13 @@ def _postprocess_musicxml_layout(
         for ch in extra_children:
             lyric_el.append(ch)
 
-    # 5. Garantizar placement="above" en direcciones de tempo/texto para que Verovio no las
-    # dibuje debajo del pentagrama encima de la letra.
+    # 5. Garantizar placement="above" en direcciones de tempo, texto y reguladores (< / >)
+    # para que Verovio los dibuje encima del pentagrama y no sobre la letra.
     for dir_el in root.findall(".//direction"):
         if "placement" not in dir_el.attrib and (
-            dir_el.find(".//metronome") is not None or dir_el.find(".//words") is not None
+            dir_el.find(".//metronome") is not None
+            or dir_el.find(".//words") is not None
+            or dir_el.find(".//wedge") is not None
         ):
             dir_el.attrib["placement"] = "above"
 

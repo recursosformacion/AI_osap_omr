@@ -41,6 +41,43 @@ SITE_URL_FULL = "https://app.openmusicrepository.com"
 _PATH_LINE_RE = re.compile(r"M\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+L\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)")
 _TIMES_FONT_RE = re.compile(r'font-family="Times(?: New Roman)?(?:,\s*serif)?"', re.IGNORECASE)
 _LEIPZIG_ELISION_RE = re.compile(r'<tspan\s+font-family="Leipzig"[^>]*>\ue551</tspan>')
+_SYL_ELISION_PAIR_RE = re.compile(
+    r'(<text\s+x="(-?\d+(?:\.\d+)?)"\s+y="(-?\d+(?:\.\d+)?)"[^>]*>.*?)'
+    r'<tspan\s+font-family="Leipzig"[^>]*>\ue551</tspan>'
+    r'(.*?</text>)(\s*</g>\s*<g[^>]*class="syl"[^>]*>\s*<text\s+x="(-?\d+(?:\.\d+)?)"\s+y="(-?\d+(?:\.\d+)?)"[^>]*>)',
+    re.DOTALL,
+)
+
+
+def _replace_elision_with_vector_arc(svg_str: str) -> str:
+    """Sustituye el glifo Leipzig U+E551 de Verovio por un arco SVG `<path>` limpio.
+
+    Evita mezclar fuentes dentro del `<text>` de la sílaba (que en `resvg` provocaba
+    negrita/cursiva y cambio de tamaño en la primera sílaba) y centra el arco `‿`
+    exactamente en el punto de unión entre las dos sílabas elididas.
+    """
+
+    def _repl(match: re.Match[str]) -> str:
+        pre_text = match.group(1)
+        y1 = float(match.group(3))
+        post_text = match.group(4)
+        between_and_next = match.group(5)
+        x2 = float(match.group(6))
+        # El arco `‿` se centra justo antes del inicio de la segunda sílaba (x2)
+        xc = x2 - 45.0
+        half_w = 95.0
+        y_top = y1 + 18.0
+        y_ctrl = y1 + 112.0
+        arc_path = (
+            f'<path d="M {xc - half_w:.1f},{y_top:.1f} '
+            f'Q {xc:.1f},{y_ctrl:.1f} {xc + half_w:.1f},{y_top:.1f}" '
+            f'fill="none" stroke="#000000" stroke-width="26" stroke-linecap="round"/>'
+        )
+        return f"{pre_text}{post_text}{arc_path}{between_and_next}"
+
+    out = _SYL_ELISION_PAIR_RE.sub(_repl, svg_str)
+    # Eliminar cualquier resto aislado de U+E551 sin sílaba siguiente
+    return _LEIPZIG_ELISION_RE.sub("", out)
 
 
 def _svg_to_png_bytes(svg_str: str, width: int) -> bytes:
@@ -68,16 +105,8 @@ def _svg_to_png_bytes(svg_str: str, width: int) -> bytes:
         serif = "Times New Roman"
         sans = "Arial"
 
-    has_dejavu_sans = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").is_file()
-    elision_replacement = (
-        '<tspan font-family="DejaVu Sans" font-size="380px">\u203f</tspan>'
-        if has_dejavu_sans
-        else '<tspan font-size="380px">_</tspan>'
-    )
     patched_svg = _TIMES_FONT_RE.sub(f'font-family="{serif}, serif"', svg_str)
-    patched_svg = _LEIPZIG_ELISION_RE.sub(elision_replacement, patched_svg)
-    if not has_dejavu_sans:
-        patched_svg = patched_svg.replace("\u203f", "_")
+    patched_svg = _replace_elision_with_vector_arc(patched_svg)
     return resvg_py.svg_to_bytes(
         svg_string=patched_svg,
         width=width,
@@ -436,7 +465,7 @@ def _render_intro_frame(
             logo_im = Image.open(logo_path).convert("RGBA").resize((logo_size, logo_size), Image.Resampling.LANCZOS)
             bg.alpha_composite(logo_im, ((VIDEO_W - logo_size) // 2, y_cursor))
             y_cursor += logo_size + 18
-        except Exception:
+        except Exception:  # noqa: BLE001
             logo_path = None
     if logo_path is None:
         cx, cy, r = VIDEO_W // 2, y_cursor + 48, 48
@@ -545,8 +574,8 @@ def _encode_video_from_layout(
     ]
     font_title = _load_font(21)
     font_sub = _load_font(16)
-    intro_frames = int(round(INTRO_SECONDS * VIDEO_FPS))
-    intro_ms = int(round(INTRO_SECONDS * 1000))
+    intro_frames = round(INTRO_SECONDS * VIDEO_FPS)
+    intro_ms = round(INTRO_SECONDS * 1000)
     intro_bytes = _render_intro_frame(title=title, subtitle=subtitle, author_name=author_name).tobytes()
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)

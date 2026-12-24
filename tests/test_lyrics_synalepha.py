@@ -688,3 +688,26 @@ def test_split_token_by_printed_elision_arc_restores_ta_o_without_false_positive
     tok_no_arc = LyricToken(text="pau", x_rel=0.5, syllabic="single", verse=1)
     assert not _split_token_by_elision_arc(tok_no_arc, strip_clean, 30.0, 75.0, 50.0, next_verse_yc=92.0)
     assert tok_no_arc.text == "pau"
+
+
+def test_svg_elision_vector_arc_keeps_text_clean_without_font_switch() -> None:
+    """El reemplazo SVG de U+E551 debe eliminar el <tspan Leipzig> y dibujar un <path> limpio."""
+    from osap_omr.video_synth import _replace_elision_with_vector_arc
+
+    sample_svg = (
+        '<g class="verse">'
+        '<g class="syl"><text x="2223" y="1752" font-size="0px">'
+        '<tspan class="text"><tspan font-size="405px">tre</tspan></tspan>'
+        '<tspan font-family="Leipzig" font-size="720px">\ue551</tspan>'
+        '</text></g>'
+        '<g class="syl"><text x="2896" y="1752" font-size="0px">'
+        '<tspan class="text"><tspan font-size="405px">al</tspan></tspan>'
+        '</text></g></g>'
+    )
+    out = _replace_elision_with_vector_arc(sample_svg)
+    assert "\ue551" not in out
+    assert "Leipzig" not in out
+    assert "DejaVu Sans" not in out
+    assert '<path d="M ' in out
+    assert '<tspan font-size="405px">tre</tspan>' in out
+    assert '<tspan font-size="405px">al</tspan>' in out
