@@ -233,8 +233,8 @@ def _assign_verses_by_y(
             clusters.append([y])
         else:
             clusters[-1].append(y)
-    # Descartar clusters espurios con 1 sola caja si hay clusters principales, y limitar a 2 estrofas
-    line_centers = [sum(c) / len(c) for c in clusters[:2]]
+    # Soportar hasta 4 estrofas/líneas (p. ej. 2 estrofas bilingües catalán+inglés)
+    line_centers = [sum(c) / len(c) for c in clusters[:4]]
 
     assigned: list[tuple[int, int, float, float, float, str]] = []
     for m_idx, bx0, bx1, cell_w, yc, text in boxes:
@@ -361,7 +361,7 @@ def extract_lyrics_by_measure(
             continue
 
         strip_rgb = strip_gray.convert("RGB")
-        scale = 1.4 if strip_rgb.height < 80 else 1.0
+        scale = 1.6 if strip_rgb.height < 140 else 1.0
         if scale != 1.0:
             strip_up = strip_rgb.resize(
                 (max(1, round(strip_rgb.width * scale)), max(1, round(strip_rgb.height * scale))),
@@ -515,11 +515,12 @@ def extract_lyrics_by_measure(
         for i in range(len(seq) - 1):
             _m1, t1, x1_abs = seq[i]
             _m2, t2, x2_abs = seq[i + 1]
-            # Caso 1: guion ya leído en t2 pero faltaba en t1
-            if t2.syllabic in ("middle", "end") and t1.syllabic == "single":
+            # Caso 1: guion ya leído en t2 pero faltaba en t1 (solo si t2 realmente tiene guion inicial
+            # y hay tinta de guion o están en compases adyacentes, evitando unir palabras como "te" + "cla")
+            if t2.syllabic in ("middle", "end") and t1.syllabic == "single" and _m2 > _m1:
                 t1.syllabic = "begin"
                 continue
-            if t1.syllabic in ("begin", "middle") and t2.syllabic == "single":
+            if t1.syllabic in ("begin", "middle") and t2.syllabic == "single" and _m2 > _m1:
                 t2.syllabic = "end"
                 continue
             # Caso 2: comprobar si hay un guion impreso real en el hueco entre t1 y t2
@@ -869,9 +870,9 @@ def detect_measure_notehead_xs(
     # puede contener notas cantables muy a la izquierda de esa primera sílaba.
     left_skip = 2
     if measure_index == 0:
-        left_skip = min(int(cell_w * 0.35), max(4, int(round(ls * 2.8))))
+        left_skip = min(int(cell_w * 0.35), max(4, round(ls * 2.8)))
         if first_lyric_x_rel is not None and first_lyric_x_rel > 0.08:
-            lyric_skip = int(round(max(0.0, first_lyric_x_rel - 0.05) * cell_w))
+            lyric_skip = round(max(0.0, first_lyric_x_rel - 0.05) * cell_w)
             left_skip = min(int(cell_w * 0.60), max(left_skip, lyric_skip))
     right_skip = max(left_skip + 4, cell_w - 2)
     if right_skip <= left_skip + 4:
@@ -881,14 +882,14 @@ def detect_measure_notehead_xs(
     if float(col_ink.max()) <= 0.0:
         return None
 
-    k = max(3, int(round(ls * 0.55)))
+    k = max(3, round(ls * 0.55))
     if k % 2 == 0:
         k += 1
     kernel = np.ones(k, dtype=np.float32) / float(k)
     smooth = np.convolve(col_ink, kernel, mode="same")
 
     thresh = max(1.0, float(smooth.max()) * 0.24)
-    min_dist = max(4, int(round(ls * 0.95)))
+    min_dist = max(4, round(ls * 0.95))
 
     # Detección voraz de picos locales separados al menos `min_dist` px
     candidates: list[tuple[float, int]] = []

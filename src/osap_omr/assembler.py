@@ -10,15 +10,20 @@ Fase 2:
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-import re
 from xml.etree import ElementTree as ET
 
 from music21 import clef, converter, key, layout, meter, note, stream, tempo
 
+from osap_omr.above_staff import (
+    attach_above_staff_annotations,
+    detect_hairpins_in_system,
+    extract_above_staff_expressions,
+)
 from osap_omr.layout import StaffCrop
 from osap_omr.lyrics import (
     LyricToken,
@@ -187,8 +192,21 @@ def _parse_tempo_mark(tempo_str: str | None) -> tempo.MetronomeMark | None:
                 break
     if bpm is None:
         return None
-    label = re.sub(r"\([^)]*\)", "", raw).strip(" -·,;") or None
-    return tempo.MetronomeMark(text=label, number=bpm)
+    # Limpiar texto del tempo para dejar solo la indicación musical (p. ej. "Poco andante")
+    # sin arrastrar notas editoriales ni "= ca. 54)" que ya va en el metrónomo.
+    label: str | None = None
+    low = raw.lower()
+    for word, _ in _TEMPO_WORD_BPM:
+        if word in low:
+            label = word.capitalize()
+            break
+    if label is None:
+        cleaned = re.sub(r"\([^)]*\)", "", raw)
+        cleaned = re.sub(r"=\s*(?:ca\.?|circa|aprox\.?)?\s*\d{2,3}\b", "", cleaned, flags=re.IGNORECASE)
+        label = cleaned.strip(" -·,;*)(") or None
+    mm = tempo.MetronomeMark(text=label, number=bpm)
+    mm.placement = "above"
+    return mm
 
 
 def _postprocess_musicxml_layout(
@@ -334,6 +352,14 @@ def _postprocess_musicxml_layout(
             t_tag.text = seg
         for ch in extra_children:
             lyric_el.append(ch)
+
+    # 5. Garantizar placement="above" en direcciones de tempo/texto para que Verovio no las
+    # dibuje debajo del pentagrama encima de la letra.
+    for dir_el in root.findall(".//direction"):
+        if "placement" not in dir_el.attrib and (
+            dir_el.find(".//metronome") is not None or dir_el.find(".//words") is not None
+        ):
+            dir_el.attrib["placement"] = "above"
 
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="unicode")
@@ -759,6 +785,28 @@ def assemble_score(
                     lyrics_attached += attach_lyrics_by_measure(
                         sys_built_measures, tokens_by_m, crop=src_crop
                     )
+
+            # Detectar reguladores (< / >) y expresiones sobre el pentagrama (Fine, molto rit., Più mosso…)
+            if entry is not None and entry[0].crop is not None:
+                src_crop = entry[0].crop
+                is_vocal_or_top = slot == 0 or (max_staves >= 3 and slot < max_staves - 2)
+                if is_vocal_or_top:
+                    anns = detect_hairpins_in_system(src_crop, expected_measures=n_measures)
+                    if sys_idx > 0 or slot > 0:
+                        pw_above = (
+                            pdf_words_cache.get(entry[0].page_number)
+                            if extract_lyrics and entry[0].page_number in pdf_words_cache
+                            else None
+                        )
+                        anns.extend(
+                            extract_above_staff_expressions(
+                                src_crop,
+                                expected_measures=n_measures,
+                                pdf_words=pw_above,
+                            )
+                        )
+                    if anns:
+                        attach_above_staff_annotations(sys_built_measures, anns, part=parts[slot])
 
             for m_built in sys_built_measures:
                 parts[slot].append(m_built)

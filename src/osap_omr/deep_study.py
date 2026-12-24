@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pymupdf
-import resvg_py
 from music21 import converter, note
 from PIL import Image, ImageFilter, ImageOps
 
@@ -346,9 +345,11 @@ def render_musicxml_to_pdf(xml_path: Path, out_pdf_path: Path) -> Path:
     page_count = max(1, int(tk.getPageCount()))
     doc = pymupdf.open()
     try:
+        from osap_omr.video_synth import _svg_to_png_bytes
+
         for pno in range(1, page_count + 1):
             svg_str = tk.renderToSVG(pno)
-            png_bytes = resvg_py.svg_to_bytes(svg_string=svg_str, width=1654)
+            png_bytes = _svg_to_png_bytes(svg_str, width=1654)
             # A4 en puntos PDF (595.28 x 841.89)
             page = doc.new_page(width=595.28, height=841.89)
             page.insert_image(page.rect, stream=png_bytes)

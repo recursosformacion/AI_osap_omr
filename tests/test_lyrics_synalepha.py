@@ -7,12 +7,12 @@ from pathlib import Path
 from music21 import note, stream
 from PIL import Image, ImageDraw
 
+from osap_omr.layout import StaffCrop
 from osap_omr.lyrics import (
     LyricToken,
     attach_lyrics_to_measures,
     detect_measure_notehead_xs,
 )
-from osap_omr.layout import StaffCrop
 
 
 def test_synalepha_merges_vowel_pairs_without_tofu_char() -> None:
@@ -145,3 +145,38 @@ def test_postprocess_expands_synalepha_to_musicxml_elision(tmp_path: Path) -> No
         ("syllabic", "single"),
         ("text", "ens"),
     ]
+
+
+def test_detect_hairpins_crescendo_and_diminuendo(tmp_path: Path) -> None:
+    from osap_omr.above_staff import detect_hairpins_in_system
+
+    # 2 compases (0..300 y 300..600), pentagrama en y=90..130 (ls=10)
+    img = Image.new("L", (600, 180), 255)
+    draw = ImageDraw.Draw(img)
+    for y in (90, 100, 110, 120, 130):
+        draw.line([(0, y), (599, y)], fill=0, width=1)
+    # Compás 0: crescendo '<' en y=60..76 (cerrado a la izquierda x=50, abierto a la derecha x=250)
+    draw.line([(50, 68), (250, 60)], fill=0, width=2)
+    draw.line([(50, 68), (250, 76)], fill=0, width=2)
+    # Compás 1: diminuendo '>' en y=60..76 (abierto a la izquierda x=350, cerrado a la derecha x=550)
+    draw.line([(350, 60), (550, 68)], fill=0, width=2)
+    draw.line([(350, 76), (550, 68)], fill=0, width=2)
+
+    img_path = tmp_path / "hairpins.png"
+    img.save(img_path)
+    crop = StaffCrop(
+        system_index=0,
+        staff_index=0,
+        crop_path=img_path,
+        staff_y_top=90,
+        staff_y_bottom=130,
+        staff_x_left=0,
+        staff_x_right=600,
+        line_spacing=10.0,
+        page_image_path=img_path,
+        page_y_top=90,
+        page_y_bottom=130,
+        measure_bounds_x=[0, 300, 600],
+    )
+    anns = detect_hairpins_in_system(crop, expected_measures=2)
+    assert [(a.measure_index, a.kind) for a in anns] == [(0, "crescendo"), (1, "diminuendo")]
